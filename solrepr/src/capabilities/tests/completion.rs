@@ -4,9 +4,12 @@ use crate::hir::exprs::Expr;
 use crate::hir::resolver::Resolver;
 use crate::hir::tests::helper::*;
 use crate::ir::def_map::DefId;
+use crate::paths::NormalizedPath;
 use crate::salsa::hir_db::container_at;
 use crate::salsa::{Db, File, HirDb, RootDb};
-use lsp_types::{CompletionItem as LspCompletionItem, CompletionTriggerKind};
+use crate::workspace::{LoadedFile, Remapping};
+use lsp_types::{CompletionItem as LspCompletionItem, CompletionTextEdit, CompletionTriggerKind};
+use ropey::Rope;
 
 /// Drive the dot-completion path the way `completion()` does, using a
 /// literal marker string to locate the cursor.
@@ -154,7 +157,7 @@ fn bare_completion_lists_accessible_inherited_members() {
     let offset = (text.find("marker").expect("marker") + "marker".len()) as u32;
     let container = container_at(&db, file, offset).unwrap();
     let resolver = Resolver::build(&db, container);
-    let labels: Vec<String> = complete_expr(&db, &resolver, container, offset)
+    let labels: Vec<String> = complete_expr(&db, &resolver, container, offset, CompletionFilter::EXPR)
         .into_iter()
         .map(|item| item.label)
         .collect();
@@ -171,6 +174,18 @@ fn bare_completion_lists_accessible_inherited_members() {
             "inaccessible `{denied}` must not be offered"
         );
     }
+}
+
+/// Within the declaring contract the same rule applies: `private` is visible,
+/// but an `external` function cannot be called by bare name.
+#[test]
+fn bare_completion_filters_by_visibility_in_the_own_contract() {
+    let (db, file) = make_test_db(
+        "contract C { uint256 private priv; function fpriv() private {} function fext() external {} function probe() public { /*here*/ } }",
+    );
+    let labels = labels_at(&db, file, "/*here*/");
+    assert_offered(&labels, &["priv", "fpriv()"]);
+    assert_absent(&labels, &["fext"]);
 }
 
 // MARK: Braced groups — named arguments and call options
@@ -580,7 +595,7 @@ fn local_completion_separates_its_type_hint() {
     let offset = (text.find(marker).expect("marker") + marker.len()) as u32;
     let container = container_at(&db, file, offset).expect("container");
     let resolver = Resolver::build(&db, container);
-    let item = complete_expr(&db, &resolver, container, offset)
+    let item = complete_expr(&db, &resolver, container, offset, CompletionFilter::EXPR)
         .into_iter()
         .find(|item| item.label == "amount")
         .expect("the local should be offered");
@@ -591,4 +606,681 @@ fn local_completion_separates_its_type_hint() {
         "amount uint256",
         "the type hint must not be glued to the label"
     );
+}
+
+// MARK: Context detection
+
+const CONTEXT_FIXTURE: &str = r#"
+    import "./A.sol" /*importHere*/;
+    interface IERC20 { function transfer(address to, uint256 amount) external returns (bool); }
+    contract Base {}
+    contract Other {}
+    library Lib { function helper() internal {} }
+    struct Pair { uint256 a; uint256 b; }
+    contract C is Base {
+        /*itemHere*/
+        uint256 state;
+        event Paid(address indexed from);
+        error Failed(uint256 code);
+        modifier onlyOwner() { _; }
+        function f(uint256 param) public onlyOwner {
+            uint256 local;
+            /*bodyHere*/
+        }
+        function g(/*typeHere*/ uint256) public {}
+        function h() public /*modifierHere*/ onlyOwner {}
+        function i() public onlyOwner(/*modifierArgsHere*/) {}
+        function j() public { emit /*emitHere*/; }
+        function k() public { emit Paid(/*emitArgsHere*/); }
+        function l() public { revert /*revertHere*/; }
+        function m() public { revert Failed(/*revertArgsHere*/); }
+    }
+    contract D is Base /*inheritanceHere*/ {}
+    contract E { modifier onlyDeployer() { _; } constructor() /*ctorHere*/ {} }
+    /*fileHere*/
+"#;
+
+/// Drive `detect_ctx` + dispatch the way `completion()` does, with the cursor
+/// at the start of a comment marker so the comment's text never leaks into the
+/// context's text window.
+fn items_at(db: &Db, file: File, marker: &str) -> Vec<LspCompletionItem> {
+    let text = db.text(file);
+    let offset = text.find(marker).expect("marker") as u32;
+    let named = db.named_node_at(file, offset).expect("node at marker");
+    let container = container_at(db, file, offset).expect("container");
+    let resolver = Resolver::build(db, container);
+    let Some(kind) = detect_ctx(&named, offset, CompletionTriggerKind::INVOKED, None) else {
+        return Vec::new();
+    };
+    complete_at(db, &resolver, container, offset, kind)
+}
+
+fn labels_at(db: &Db, file: File, marker: &str) -> Vec<String> {
+    items_at(db, file, marker).into_iter().map(|item| item.label).collect()
+}
+
+fn assert_offered(labels: &[String], expected: &[&str]) {
+    for label in expected {
+        assert!(
+            labels
+                .iter()
+                .any(|offered| offered == label || offered.starts_with(&format!("{label}("))),
+            "`{label}` should be offered; got {labels:?}"
+        );
+    }
+}
+
+fn assert_absent(labels: &[String], denied: &[&str]) {
+    for label in denied {
+        assert!(
+            !labels
+                .iter()
+                .any(|offered| offered == label || offered.starts_with(&format!("{label}("))),
+            "`{label}` must not be offered; got {labels:?}"
+        );
+    }
+}
+
+#[test]
+fn expression_position_offers_values_and_casts() {
+    let (db, file) = make_test_db(CONTEXT_FIXTURE);
+    let labels = labels_at(&db, file, "/*bodyHere*/");
+    assert_offered(&labels, &["local", "param", "state", "Base"]);
+    assert_absent(&labels, &["Paid", "Failed", "onlyOwner"]);
+}
+
+#[test]
+fn modifier_position_offers_only_modifiers() {
+    let (db, file) = make_test_db(CONTEXT_FIXTURE);
+    let labels = labels_at(&db, file, "/*modifierHere*/");
+    assert_offered(&labels, &["onlyOwner"]);
+    assert_absent(&labels, &["state", "local", "param", "Base", "msg", "contract"]);
+}
+
+#[test]
+fn modifier_arguments_are_expressions() {
+    let (db, file) = make_test_db(CONTEXT_FIXTURE);
+    let labels = labels_at(&db, file, "/*modifierArgsHere*/");
+    assert_absent(&labels, &["onlyOwner", "Paid", "Failed"]);
+}
+
+#[test]
+fn type_position_offers_only_types() {
+    let (db, file) = make_test_db(CONTEXT_FIXTURE);
+    let labels = labels_at(&db, file, "/*typeHere*/");
+    assert_offered(&labels, &["Base", "uint256", "Pair"]);
+    assert_absent(&labels, &["state", "local", "onlyOwner", "msg"]);
+}
+
+#[test]
+fn inheritance_offers_only_contracts_and_never_the_declared_one() {
+    let (db, file) = make_test_db(CONTEXT_FIXTURE);
+    let labels = labels_at(&db, file, "/*inheritanceHere*/");
+    assert_offered(&labels, &["Base", "Other"]);
+    assert_absent(
+        &labels,
+        &["D", "Lib", "Pair", "uint256", "state", "local", "onlyOwner", "msg", "contract"],
+    );
+}
+
+#[test]
+fn a_constructor_header_offers_contracts_and_modifiers() {
+    let (db, file) = make_test_db(CONTEXT_FIXTURE);
+    let labels = labels_at(&db, file, "/*ctorHere*/");
+    assert_offered(&labels, &["Base", "Other", "onlyDeployer"]);
+    assert_absent(&labels, &["E", "state", "uint256", "msg"]);
+}
+
+#[test]
+fn a_contract_body_offers_declaration_snippets_and_types() {
+    let (db, file) = make_test_db(CONTEXT_FIXTURE);
+    let labels = labels_at(&db, file, "/*itemHere*/");
+    assert_offered(&labels, &["function", "uint256", "Base"]);
+    assert_absent(&labels, &["msg", "state", "onlyOwner", "local"]);
+}
+
+#[test]
+fn a_file_item_list_offers_top_level_declarations() {
+    let (db, file) = make_test_db(CONTEXT_FIXTURE);
+    let labels = labels_at(&db, file, "/*fileHere*/");
+    assert_offered(&labels, &["contract", "interface", "library", "uint256", "Base"]);
+    assert_absent(&labels, &["constructor", "modifier", "msg", "state"]);
+}
+
+#[test]
+fn a_function_body_has_no_declaration_snippets() {
+    let (db, file) = make_test_db(CONTEXT_FIXTURE);
+    let labels = labels_at(&db, file, "/*bodyHere*/");
+    assert_absent(&labels, &["function", "contract", "modifier", "struct"]);
+}
+
+#[test]
+fn emit_position_offers_events() {
+    let (db, file) = make_test_db(CONTEXT_FIXTURE);
+    let labels = labels_at(&db, file, "/*emitHere*/");
+    assert_offered(&labels, &["Paid"]);
+    assert_absent(&labels, &["Failed", "state", "msg"]);
+}
+
+#[test]
+fn revert_position_offers_errors() {
+    let (db, file) = make_test_db(CONTEXT_FIXTURE);
+    let labels = labels_at(&db, file, "/*revertHere*/");
+    assert_offered(&labels, &["Failed"]);
+    assert_absent(&labels, &["Paid", "state", "msg"]);
+}
+
+#[test]
+fn emit_and_revert_arguments_are_expressions() {
+    let (db, file) = make_test_db(CONTEXT_FIXTURE);
+    for marker in ["/*emitArgsHere*/", "/*revertArgsHere*/"] {
+        let labels = labels_at(&db, file, marker);
+        assert_absent(&labels, &["Paid", "Failed"]);
+    }
+}
+
+#[test]
+fn import_position_offers_nothing() {
+    let (db, file) = make_test_db(CONTEXT_FIXTURE);
+    assert!(labels_at(&db, file, "/*importHere*/").is_empty());
+}
+
+const IMPORT_DEP: &str = r#"
+    import {Helper} from "./Helper.sol";
+    import "./Global.sol";
+    contract Base { function transfer() public {} }
+    interface IERC20 {}
+    library Lib { function f() internal {} }
+    struct Pair { uint256 a; }
+    enum Kind { A }
+    error Failed();
+    event Paid();
+    uint256 constant X = 1;
+    function helper() {}
+    using Lib for uint256;
+"#;
+
+const IMPORT_HELPER: &str = "contract Helper {}\n";
+const IMPORT_GLOBAL: &str = "contract Reexported {}\n";
+
+const PATH_DEP: &str = "contract Dep {}\n";
+const PATH_HELPER: &str = "contract Helper {}\n";
+const PATH_NESTED: &str = "contract Nested {}\n";
+const PATH_TOKEN: &str = "contract Token {}\n";
+
+/// `src/{Dep,Helper,sub/Nested}.sol`, `lib/Token.sol`, and `@lib/` → `lib/`.
+fn import_path_db(main: &str) -> (Db, File) {
+    let mut workspace = test_workspace(main);
+    let root = workspace.roots[0].path.clone();
+    for (name, text) in [
+        ("src/Dep.sol", PATH_DEP),
+        ("src/Helper.sol", PATH_HELPER),
+        ("src/sub/Nested.sol", PATH_NESTED),
+        ("lib/Token.sol", PATH_TOKEN),
+    ] {
+        workspace.roots[0].files.push(LoadedFile {
+            path: NormalizedPath::new(root.join(name)),
+            text: Some(Rope::from_str(text)),
+        });
+    }
+    workspace.packages[0].remappings.push(Remapping {
+        context: None,
+        prefix: "@lib/".to_string(),
+        target: NormalizedPath::new(root.join("lib")),
+    });
+    let main_path = workspace.roots[0].files[0].path.clone();
+    let db = Db::new(workspace);
+    let file = db.file(&main_path).expect("Main is indexed");
+    (db, file)
+}
+
+/// The text a completion replaces the string contents with.
+fn replaced_with(items: &[LspCompletionItem], label: &str) -> String {
+    let item = items.iter().find(|item| item.label == label).unwrap_or_else(|| {
+        panic!(
+            "`{label}` not offered; got {:?}",
+            items.iter().map(|i| &i.label).collect::<Vec<_>>()
+        )
+    });
+    match item.text_edit.as_ref().expect("a text edit") {
+        CompletionTextEdit::Edit(edit) => edit.new_text.clone(),
+        CompletionTextEdit::InsertAndReplace(edit) => edit.new_text.clone(),
+    }
+}
+
+/// A workspace with `main` plus the three files `IMPORT_DEP` references.
+fn import_db(main: &str) -> (Db, File) {
+    let mut workspace = test_workspace(main);
+    let root = workspace.roots[0].path.clone();
+    for (name, text) in [
+        ("src/Dep.sol", IMPORT_DEP),
+        ("src/Helper.sol", IMPORT_HELPER),
+        ("src/Global.sol", IMPORT_GLOBAL),
+    ] {
+        workspace.roots[0].files.push(LoadedFile {
+            path: NormalizedPath::new(root.join(name)),
+            text: Some(Rope::from_str(text)),
+        });
+    }
+    let main_path = workspace.roots[0].files[0].path.clone();
+    let db = Db::new(workspace);
+    let file = db.file(&main_path).expect("Main is indexed");
+    (db, file)
+}
+
+/// A named-import list offers the dep's own symbols plus what it re-exports,
+/// and never a member or a `using`.
+#[test]
+fn a_named_import_list_offers_the_dep_symbols() {
+    let (db, file) = import_db("import { /*here*/ } from \"./Dep.sol\";\ncontract C {}\n");
+    let labels = labels_at(&db, file, "/*here*/");
+    assert_offered(
+        &labels,
+        &[
+            "Base",       // own contract
+            "IERC20",     // own interface
+            "Lib",        // own library
+            "Pair",       // own struct
+            "Kind",       // own enum
+            "Failed",     // own error
+            "Paid",       // own event
+            "X",          // own constant
+            "helper",     // own free function
+            "Helper",     // named import in the dep
+            "Reexported", // global import in the dep
+        ],
+    );
+    assert_absent(&labels, &["transfer", "using", "C"]);
+}
+
+/// A symbol already listed is not offered again.
+#[test]
+fn a_named_import_list_skips_symbols_already_listed() {
+    let (db, file) = import_db("import { Base, /*here*/ } from \"./Dep.sol\";\ncontract C {}\n");
+    let labels = labels_at(&db, file, "/*here*/");
+    assert_absent(&labels, &["Base"]);
+    assert_offered(&labels, &["IERC20"]);
+}
+
+/// After `as` the position is a fresh alias, not a symbol.
+#[test]
+fn an_import_alias_position_offers_nothing() {
+    let (db, file) = import_db("import { Base as /*here*/ } from \"./Dep.sol\";\ncontract C {}\n");
+    assert!(labels_at(&db, file, "/*here*/").is_empty());
+}
+
+/// An unresolvable source has no symbols to offer.
+#[test]
+fn an_unresolved_import_list_offers_nothing() {
+    let (db, file) = import_db("import { /*here*/ } from \"./Missing.sol\";\ncontract C {}\n");
+    assert!(labels_at(&db, file, "/*here*/").is_empty());
+}
+
+/// `{` and `,` inside an import list open the symbol list.
+#[test]
+fn import_list_braces_and_commas_trigger_symbols() {
+    for (source, trigger) in [
+        ("import { /*here*/ } from \"./Dep.sol\";\ncontract C {}\n", "{"),
+        ("import { Base, /*here*/ } from \"./Dep.sol\";\ncontract C {}\n", ","),
+    ] {
+        let (db, file) = import_db(source);
+        assert!(
+            matches!(
+                trigger_context_at(&db, file, "/*here*/", trigger),
+                Some(CompletionContextKind::ImportNames { .. })
+            ),
+            "`{trigger}` in an import list should open the symbol list"
+        );
+        assert_offered(&labels_at(&db, file, "/*here*/"), &["IERC20"]);
+    }
+}
+
+/// An `override(…)` list offers only the bases that define the member — not the
+/// unrelated base, and no values or builtins.
+#[test]
+fn an_override_list_offers_only_the_defining_bases() {
+    let (db, file) = make_test_db(
+        "contract A { function f() public virtual {} } \
+         contract B { function f() public virtual {} } \
+         contract D {} \
+         contract C is A, B, D { function f() public override(/*here*/) {} }",
+    );
+    let labels = labels_at(&db, file, "/*here*/");
+    assert_offered(&labels, &["A", "B"]);
+    assert_absent(&labels, &["D", "C", "f", "uint256", "msg"]);
+}
+
+/// A base already listed in the specifier is not offered again.
+#[test]
+fn an_override_list_skips_bases_already_listed() {
+    let (db, file) = make_test_db(
+        "contract A { function f() public virtual {} } \
+         contract B { function f() public virtual {} } \
+         contract C is A, B { function f() public override(A, /*here*/) {} }",
+    );
+    let labels = labels_at(&db, file, "/*here*/");
+    assert_offered(&labels, &["B"]);
+    assert_absent(&labels, &["A"]);
+}
+
+/// An unclosed `override(` is recognised from the text and offers the same set.
+#[test]
+fn an_unclosed_override_list_offers_the_defining_bases() {
+    let (db, file) =
+        make_test_db("contract A { function f() public virtual {} } contract C is A { function f() public override(/*here*/ {} }");
+    let labels = labels_at(&db, file, "/*here*/");
+    assert_offered(&labels, &["A"]);
+    assert_absent(&labels, &["uint256", "msg"]);
+}
+
+/// Modifiers carry the same override list as functions.
+#[test]
+fn an_override_list_covers_modifiers() {
+    let (db, file) = make_test_db("contract A { modifier m() virtual { _; } } contract C is A { modifier m() override(/*here*/) { _; } }");
+    let labels = labels_at(&db, file, "/*here*/");
+    assert_offered(&labels, &["A"]);
+    assert_absent(&labels, &["uint256", "msg"]);
+}
+
+/// A path lists one directory level: files and the next directories, never a
+/// nested file directly. A directory is inserted without its `/`, so typing it
+/// fires the trigger for the next level.
+#[test]
+fn an_import_path_lists_one_directory_level() {
+    let (db, file) = import_path_db("import \".//*here*/\";\ncontract C {}\n");
+    let items = items_at(&db, file, "/*here*/");
+    let labels: Vec<String> = items.iter().map(|item| item.label.clone()).collect();
+    assert_offered(&labels, &["Dep.sol", "Helper.sol", "sub"]);
+    assert_absent(&labels, &["Nested.sol", "Token.sol", "sub/"]);
+    assert_eq!(replaced_with(&items, "Dep.sol"), "./Dep.sol");
+    assert_eq!(replaced_with(&items, "sub"), "./sub");
+}
+
+/// The typed segment narrows the list; a nested file stays behind its directory.
+#[test]
+fn an_import_path_narrows_on_the_typed_segment() {
+    let (db, file) = import_path_db("import \"./D/*here*/\";\ncontract C {}\n");
+    let labels = labels_at(&db, file, "/*here*/");
+    assert_offered(&labels, &["Dep.sol"]);
+    assert_absent(&labels, &["Helper.sol", "sub/"]);
+}
+
+/// A `/` descends one directory, and the edit keeps the typed directory.
+#[test]
+fn an_import_path_descends_a_directory() {
+    let (db, file) = import_path_db("import \"./sub//*here*/\";\ncontract C {}\n");
+    let items = items_at(&db, file, "/*here*/");
+    let labels: Vec<String> = items.iter().map(|item| item.label.clone()).collect();
+    assert_offered(&labels, &["Nested.sol"]);
+    assert_absent(&labels, &["Dep.sol"]);
+    assert_eq!(replaced_with(&items, "Nested.sol"), "./sub/Nested.sol");
+}
+
+/// A bare path is package-root relative, not relative to the importing file.
+#[test]
+fn an_import_path_from_the_package_root() {
+    let (db, file) = import_path_db("import \"/*here*/\";\ncontract C {}\n");
+    let labels = labels_at(&db, file, "/*here*/");
+    assert_offered(&labels, &["src", "lib"]);
+    assert_absent(&labels, &["Dep.sol"]);
+}
+
+/// A remapped prefix resolves through the package's remappings.
+#[test]
+fn an_import_path_follows_a_remapping() {
+    let (db, file) = import_path_db("import \"@lib//*here*/\";\ncontract C {}\n");
+    let items = items_at(&db, file, "/*here*/");
+    let labels: Vec<String> = items.iter().map(|item| item.label.clone()).collect();
+    assert_offered(&labels, &["Token.sol"]);
+    assert_absent(&labels, &["@lib/"]);
+    assert_eq!(replaced_with(&items, "Token.sol"), "@lib/Token.sol");
+}
+
+/// A partial remapping prefix completes to the remapping itself — without the
+/// trailing `/`, so typing it fires the trigger for the next level.
+#[test]
+fn a_partial_remapping_prefix_completes() {
+    let (db, file) = import_path_db("import \"@li/*here*/\";\ncontract C {}\n");
+    let items = items_at(&db, file, "/*here*/");
+    assert_offered(&items.iter().map(|item| item.label.clone()).collect::<Vec<_>>(), &["@lib"]);
+    assert_eq!(replaced_with(&items, "@lib"), "@lib");
+
+    let (db, file) = import_path_db("import \"@li//*here*/\";\ncontract C {}\n");
+    let items = items_at(&db, file, "/*here*/");
+    assert_offered(&items.iter().map(|item| item.label.clone()).collect::<Vec<_>>(), &["@lib/"]);
+    assert_eq!(replaced_with(&items, "@lib/"), "@lib/");
+}
+
+/// `.` inside an import string is a path separator, not a member access.
+#[test]
+fn a_dot_in_an_import_path_is_not_a_member_access() {
+    let (db, file) = import_path_db("import \".//*here*/\";\ncontract C {}\n");
+    assert!(matches!(
+        trigger_context_at(&db, file, "/*here*/", "."),
+        Some(CompletionContextKind::ImportPath { .. })
+    ));
+}
+
+/// An imported declaration's byte range means nothing in the importing file:
+/// only a declaration in the current file can overlap the cursor.
+#[test]
+fn an_imported_base_overlapping_cursor_offset_is_not_excluded() {
+    let main = "import {Base} from \"./Base.sol\";\ncontract C is /*here*/ {}\n";
+    let cursor_offset = main.find("/*here*/").expect("marker");
+    let padding = " ".repeat(cursor_offset + 30);
+    let base = format!("contract Base {{\n{padding}\n}}\n");
+
+    let mut workspace = test_workspace(main);
+    let root = workspace.roots[0].path.clone();
+    workspace.roots[0].files.push(LoadedFile {
+        path: NormalizedPath::new(root.join("src/Base.sol")),
+        text: Some(Rope::from_str(&base)),
+    });
+    let main_path = workspace.roots[0].files[0].path.clone();
+    let db = Db::new(workspace);
+    let file = db.file(&main_path).expect("Main is indexed");
+
+    let labels = labels_at(&db, file, "/*here*/");
+    assert_offered(&labels, &["Base"]);
+    assert_absent(&labels, &["C"]);
+}
+
+#[test]
+fn a_partial_identifier_in_an_item_list_keeps_declaration_snippets() {
+    let (db, file) = make_test_db("contract C { uint256 state; fun/*here*/ }");
+    let labels = labels_at(&db, file, "/*here*/");
+    assert_offered(&labels, &["function", "uint256"]);
+    assert_absent(&labels, &["msg", "state"]);
+
+    let (db, file) = make_test_db("con/*here*/");
+    let labels = labels_at(&db, file, "/*here*/");
+    assert_offered(&labels, &["contract"]);
+    assert_absent(&labels, &["msg"]);
+}
+
+#[test]
+fn variable_initializers_are_expressions_not_item_lists() {
+    let (db, file) = make_test_db("contract C { uint256 constant X = 1; uint256 y = /*here*/; }");
+    let labels = labels_at(&db, file, "/*here*/");
+    assert_offered(&labels, &["X"]);
+    assert_absent(&labels, &["function", "contract"]);
+
+    let (db, file) = make_test_db("uint256 constant A = 1; uint256 constant B = /*here*/;");
+    let labels = labels_at(&db, file, "/*here*/");
+    assert_offered(&labels, &["A"]);
+    assert_absent(&labels, &["function", "contract"]);
+}
+
+#[test]
+fn struct_bodies_offer_types_and_enum_bodies_offer_nothing() {
+    for source in ["contract C { struct S { /*here*/ } }", "contract C { struct S { ui/*here*/ } }"] {
+        let (db, file) = make_test_db(source);
+        let labels = labels_at(&db, file, "/*here*/");
+        assert_offered(&labels, &["uint256"]);
+        assert_absent(&labels, &["function", "msg"]);
+    }
+
+    let (db, file) = make_test_db("contract C { enum E { A, /*here*/ } }");
+    assert!(labels_at(&db, file, "/*here*/").is_empty());
+
+    let (db, file) = make_test_db("contract C { mapping(address => /*here*/) public m; }");
+    let labels = labels_at(&db, file, "/*here*/");
+    assert_offered(&labels, &["uint256"]);
+    assert_absent(&labels, &["msg", "function"]);
+}
+
+/// Once a declaration's type is complete only a fresh name can follow, so
+/// nothing is offered. An unfinished type (`mapping(address =>`) is still a
+/// type position, and a comment after a completed member does not start a
+/// name slot.
+#[test]
+fn a_completed_type_leaves_only_the_name_slot() {
+    for source in [
+        "contract C { struct S { uint256 /*here*/ } }",
+        "contract C { struct S { mapping(address => uint256) /*here*/ } }",
+        "contract C { struct S { function(uint256) external /*here*/ } }",
+        "contract C { uint256 /*here*/ }",
+        "contract C { function f(uint256 /*here*/) public {} }",
+        "contract C { function f() public returns (uint256 /*here*/) {} }",
+    ] {
+        let (db, file) = make_test_db(source);
+        assert!(labels_at(&db, file, "/*here*/").is_empty(), "`{source}` should offer nothing");
+    }
+
+    for source in [
+        "contract C { struct S { mapping(address => /*here*/ } }",
+        "contract C { struct S { uint256 a; /*here*/ } }",
+        "contract C { struct S { uint256 a; // note\n    /*here*/ } }",
+        "contract C { function f(uint256 a, /*here*/) public {} }",
+        "contract C { function f() public returns (/*here*/) {} }",
+        "contract C { function f() public returns (uint256, /*here*/) {} }",
+    ] {
+        let (db, file) = make_test_db(source);
+        let labels = labels_at(&db, file, "/*here*/");
+        assert!(
+            labels.iter().any(|label| label == "uint256"),
+            "`{source}` should offer types; got {labels:?}"
+        );
+    }
+}
+
+#[test]
+fn an_undelimited_keyword_prefix_stays_an_expression() {
+    let (db, file) = make_test_db("contract C { event Paid(); function f() public { uint256 emitter = 1; emit/*here*/ } }");
+    let labels = labels_at(&db, file, "/*here*/");
+    assert_offered(&labels, &["emitter"]);
+    assert_absent(&labels, &["Paid"]);
+}
+
+/// Items are bucketed: locals, members, file declarations, builtins, snippets.
+#[test]
+fn completions_are_bucketed_by_scope() {
+    let (db, file) = make_test_db(
+        "contract Base {}\ncontract C is Base { uint256 state; function f(uint256 param) public { uint256 local; /*here*/ } }",
+    );
+    let items = items_at(&db, file, "/*here*/");
+    let tier = |label: &str| {
+        items
+            .iter()
+            .find(|item| item.label == label)
+            .and_then(|item| item.sort_text.clone())
+            .unwrap_or_else(|| panic!("`{label}` not offered"))
+    };
+
+    assert!(tier("local").starts_with("0_"), "{}", tier("local"));
+    assert!(tier("state").starts_with("1_"), "{}", tier("state"));
+    assert!(tier("Base").starts_with("2_"), "{}", tier("Base"));
+    assert!(tier("uint256").starts_with("3_"), "{}", tier("uint256"));
+}
+
+/// Interfaces and libraries cannot declare the contract-only snippets.
+#[test]
+fn item_list_snippets_respect_the_container_kind() {
+    let (db, file) = make_test_db("interface I { /*here*/ }");
+    let labels = labels_at(&db, file, "/*here*/");
+    assert_offered(&labels, &["function", "event", "struct"]);
+    assert_absent(&labels, &["constructor", "fallback", "receive", "modifier", "mapping", "contract"]);
+
+    let (db, file) = make_test_db("library L { /*here*/ }");
+    let labels = labels_at(&db, file, "/*here*/");
+    assert_offered(&labels, &["function", "event", "struct"]);
+    assert_absent(&labels, &["constructor", "fallback", "receive", "mapping", "contract"]);
+
+    let (db, file) = make_test_db("contract C { /*here*/ }");
+    let labels = labels_at(&db, file, "/*here*/");
+    assert_offered(&labels, &["constructor", "fallback", "receive", "modifier", "mapping"]);
+    assert_absent(&labels, &["contract", "interface", "library"]);
+}
+
+fn context_at(db: &Db, file: File, marker: &str) -> Option<CompletionContextKind> {
+    let text = db.text(file);
+    let offset = text.find(marker).expect("marker") as u32;
+    let node = db.named_node_at(file, offset).expect("node at marker");
+    detect_ctx(&node, offset, CompletionTriggerKind::INVOKED, None)
+}
+
+fn trigger_context_at(db: &Db, file: File, marker: &str, trigger: &str) -> Option<CompletionContextKind> {
+    let text = db.text(file);
+    let offset = text.find(marker).expect("marker") as u32;
+    let node = db.named_node_at(file, offset).expect("node at marker");
+    detect_ctx(&node, offset, CompletionTriggerKind::TRIGGER_CHARACTER, Some(trigger))
+}
+
+/// The body after `is Base` must not be classified by the header's `is`.
+#[test]
+fn a_contract_body_is_an_item_list_not_an_inheritance_list() {
+    let (db, file) = make_test_db("contract Base {}\ncontract C is Base { /*here*/ }");
+    assert!(matches!(context_at(&db, file, "/*here*/"), Some(CompletionContextKind::ItemList)));
+}
+
+/// A return list is a type position even though it is the second `(`.
+#[test]
+fn a_return_parameter_list_is_a_type_position() {
+    let (db, file) = make_test_db("contract C { function f() public returns (/*here*/) {} }");
+    assert!(matches!(context_at(&db, file, "/*here*/"), Some(CompletionContextKind::Type)));
+}
+
+/// A partial type name after `for` is still the `for` target.
+#[test]
+fn a_using_for_target_accepts_a_partial_type() {
+    let (db, file) = make_test_db("contract C { using L for ui/*here*/; }");
+    assert!(matches!(context_at(&db, file, "/*here*/"), Some(CompletionContextKind::Type)));
+}
+
+/// A `.` trigger never falls back to plain expression completion.
+#[test]
+fn a_dot_trigger_does_not_fall_back_to_expression() {
+    let (db, file) = make_test_db("contract C { function f(uint256 x) public { /*here*/ } }");
+    assert!(trigger_context_at(&db, file, "/*here*/", ".").is_none());
+}
+
+/// A `{` trigger in a body must stay silent; it is not a braced group.
+#[test]
+fn a_brace_trigger_does_not_open_expression_completion_in_a_body() {
+    let (db, file) = make_test_db("contract C { /*here*/ }");
+    assert!(trigger_context_at(&db, file, "/*here*/", "{").is_none());
+}
+
+/// A `{` trigger inside a call's braced argument list opens its keys.
+#[test]
+fn a_brace_trigger_opens_named_argument_keys() {
+    let (db, file) = make_test_db(GROUP_FIXTURE);
+    assert!(matches!(
+        trigger_context_at(&db, file, "/*empty*/", "{"),
+        Some(CompletionContextKind::BracedGroup { .. })
+    ));
+}
+
+/// A `,` trigger inside a braced group opens its keys, but a plain call's
+/// argument list stays silent.
+#[test]
+fn a_comma_trigger_only_opens_braced_keys() {
+    let (db, file) = make_test_db(GROUP_FIXTURE);
+    assert!(matches!(
+        trigger_context_at(&db, file, "/*second*/", ","),
+        Some(CompletionContextKind::BracedGroup { .. })
+    ));
+
+    let (db, file) = make_test_db("contract C { function g(uint a, uint b) internal {} function f() public { g(1, /*here*/); } }");
+    assert!(trigger_context_at(&db, file, "/*here*/", ",").is_none());
 }
