@@ -35,17 +35,21 @@ A semantic analyzer and language server for Solidity. Parsing, name resolution a
 inference run in-process, so nothing is compiled and no \`solc\` process runs as you type.
 
 ### What's in this release
-
-- **Hover** — resolved types and signatures, with NatSpec and inline \`///\` docs rendered as
-  markdown. \`@inheritdoc\` is expanded through the inheritance chain.
-- **Go to definition** — declarations, inherited members, and imports across packages.
-- **Completions** — locals, inherited members, builtins, \`using ... for\` functions, call
-  options and named arguments.
-- **Diagnostics** — semantic errors in real time, with the related locations they were decided
-  from.
-- **Workspace discovery** — Foundry, Hardhat, hybrid projects, npm and remappings, multi-root
-  workspaces, and standalone \`.sol\` files, with no configuration.
-- **Inspection** — the lowered HIR and the parsed tree-sitter AST for any selection.
+- **Find references** — across the workspace: imports, dependency roots and inherited members.
+- **Rename** — rename a declaration, with \`prepareRename\`. Dependency declarations stay read-only.
+- **Context-aware completion** — completion detects context aroubd cursor: an expression, a
+  type, a modifier list, an inheritance list, a constructor header, an \`emit\`/\`revert\` name, or a
+  declaration slot. And offers what fits.
+- **Import & path completion**
+- **Hover signatures** — function and modifier signatures now carry \`virtual\`, \`override(…)\` and
+  the modifier invocations in the header.
+- **Improved reloads and edits** — paths are normalized once at ingress through
+  \`NormalizedPath\`; unchanged documents keep their parse cache, and root replacement no longer
+  re-mints surviving file handles.
+- **Improved diagnostic anchoring** — diagnostics now anchor at the exact expressions. Function and modifier headers share their lowered facts with the body,
+  so header tokens resolve from either store.
+- **VS Code language configuration** — quotes and brackets auto-close, comments toggle, and
+  surrounding pairs work, instead of the plain-text defaults.
 
 ### VS Code extension
 

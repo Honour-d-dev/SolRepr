@@ -29,10 +29,38 @@ Declarations, inherited members, and imports across packages.
 
 ![Go to definition from an override to its base declaration](https://raw.githubusercontent.com/Honour-d-dev/SolRepr/master/docs/gifs/definition.gif)
 
+### Find references
+
+Every spelling that denotes the symbol at the cursor, across the workspace: imports, dependency
+roots and inherited members. The same engine backs rename.
+
+### Rename
+
+Rename a declaration and every spelling that denotes it, with `prepareRename` so the editor shows
+the identifier before you commit. Declarations in dependencies stay read-only.
+
 ### Completions
 
 Scope-, type- and member-aware: locals, inherited members, builtins, `using ... for` functions
 and call options. Answered from the inference tables with low latency.
+
+Completion is also position-aware. It offers only what fits in the cursor position:
+
+- **expressions** — values and type names (for casts)
+- **types** — parameters, return parameters, `using … for`, struct fields
+- **headers** — modifiers after a function's parameters; base constructors and modifiers in a
+  constructor
+- **inheritance** — contracts and interfaces only, never the one being declared
+- **`emit` / `revert`** — events and errors respectively
+- **declaration slots** — declaration snippets plus types, per container (interfaces exclude
+  `constructor`/`fallback`/`receive`/`modifier`/`mapping`, libraries exclude the first four)
+- **name slots** — after a complete type, nothing is offered: only a fresh identifier can follow
+- **import symbols** — `import { … } from "./Dep.sol"` lists the dependency's exported symbols,
+  including what it re-exports
+- **import paths** — one directory level at a time, through the project's remappings, with the
+  trailing `/` left to you so typing it opens the next level
+- **override lists** — `override(…)` offers only the base contracts that define the member
+
 
 ![Completion of a contract's members and a call's named arguments](https://raw.githubusercontent.com/Honour-d-dev/SolRepr/master/docs/gifs/completion.gif)
 
@@ -74,8 +102,6 @@ framework does — no configuration.
 Planned:
 
 - Signature help
-- Find references
-- Rename
 - Document and workspace symbols
 - Semantic tokens
 - Syntax highlighting
