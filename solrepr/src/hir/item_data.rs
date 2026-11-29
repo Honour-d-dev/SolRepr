@@ -82,6 +82,9 @@ pub struct FunctionData {
     pub mutability: Mutability,
     pub is_virtual: bool,
     pub override_specifier: Option<OverrideSpecifier>,
+    /// The header's modifier invocations in source order — `onlyOwner`,
+    /// `onlyOwner(arg)`, a base `Base(1)` — lowered as `Expr::ModifierInv`.
+    pub modifiers: Box<[ExprId]>,
     pub has_body: bool,
     pub parameters: Arena<Local>,
     pub args: Vec<LocalId>,
@@ -532,6 +535,7 @@ impl ItemBuilder {
         let node = ast.node();
         let item = &items[id];
         let mut override_specifier = None;
+        let mut modifiers = Vec::new();
         let mut parameters = Arena::new();
         let mut args = vec![];
         let mut rets = vec![];
@@ -562,7 +566,9 @@ impl ItemBuilder {
                     override_specifier = Some(self.lower_override_specifier(child));
                 }
                 NodeKind::MODIFIER_INVOCATION => {
-                    self.lower_expr(child);
+                    if let Some(modifier) = self.lower_expr(child) {
+                        modifiers.push(modifier);
+                    }
                 }
                 _ => {}
             }
@@ -578,6 +584,7 @@ impl ItemBuilder {
             mutability: item.mutability.unwrap_or_default(),
             is_virtual: item.is_virtual,
             override_specifier,
+            modifiers: modifiers.into_boxed_slice(),
             has_body: item.has_body,
             parameters,
             args,

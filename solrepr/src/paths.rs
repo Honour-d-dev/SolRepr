@@ -3,11 +3,10 @@ use std::fmt;
 use std::ops::Deref;
 use std::path::Path;
 
-use anyhow::Context;
 use camino::{Utf8Component, Utf8Path, Utf8PathBuf};
 use lsp_types::Url;
 
-/// A filesystem path normalized by [`normalize_path`].
+/// A filesystem path normalized by [`normalize`].
 ///
 /// The field is private and the unchecked constructor is discovery-only, so
 /// paths stored in workspace identity types cannot be unnormalized by accident.
@@ -16,7 +15,7 @@ pub struct NormalizedPath(Utf8PathBuf);
 
 impl NormalizedPath {
     pub fn new(path: impl AsRef<Utf8Path>) -> Self {
-        Self(normalize_path(path.as_ref()))
+        Self(normalize(path.as_ref()))
     }
 
     /// Trusted constructor for discovery walk entries beneath a root that
@@ -134,11 +133,12 @@ impl From<NormalizedPath> for Utf8PathBuf {
     }
 }
 
-fn canonicalize(path: &Utf8Path) -> anyhow::Result<Utf8PathBuf> {
-    let path = dunce::canonicalize(path).context("failed to canonicalize path")?;
-    Utf8PathBuf::from_path_buf(path).map_err(|path| anyhow::anyhow!("path is not valid UTF-8: {path:?}"))
+fn canonicalize(path: &Utf8Path) -> Option<Utf8PathBuf> {
+    let path = dunce::canonicalize(path).ok()?;
+    Utf8PathBuf::from_path_buf(path).ok()
 }
 
+/// Walks the components, resolves /./.. in the path.
 fn lexicalize(path: &Utf8Path) -> Utf8PathBuf {
     let mut out = Utf8PathBuf::new();
     for component in path.components() {
@@ -160,28 +160,28 @@ fn lexicalize(path: &Utf8Path) -> Utf8PathBuf {
     out
 }
 
-pub(crate) fn normalize_path(path: &Utf8Path) -> Utf8PathBuf {
-    if let Ok(path) = canonicalize(path) {
+pub(crate) fn normalize(path: &Utf8Path) -> Utf8PathBuf {
+    if let Some(path) = canonicalize(path) {
         return path;
     }
 
-    // Canonicalizing can fail when the file has not been saved to disk.
+    // Canonicalizing can fail when the file/path has not been saved to disk.
+    // so lexicalize first, then find the most recent canonicalizable ancestor
     let lexical = lexicalize(path);
-    if let Ok(path) = canonicalize(&lexical) {
-        return path;
-    }
 
     let mut tail = Vec::new();
     let mut ancestor = lexical.as_path();
     while let (Some(parent), Some(name)) = (ancestor.parent(), ancestor.file_name()) {
         tail.push(name);
-        if let Ok(mut canonical) = canonicalize(parent) {
-            for component in tail.into_iter().rev() {
-                canonical.push(component);
+        match canonicalize(parent) {
+            Some(mut canonical) => {
+                for component in tail.into_iter().rev() {
+                    canonical.push(component);
+                }
+                return canonical;
             }
-            return canonical;
+            None => ancestor = parent,
         }
-        ancestor = parent;
     }
     lexical
 }
@@ -193,7 +193,7 @@ mod tests {
     #[test]
     fn a_missing_path_keeps_one_separator_style() {
         let path = format!("/solrepr_missing_{}/child.sol", std::process::id());
-        let normalized = normalize_path(Utf8Path::new(&path));
+        let normalized = normalize(Utf8Path::new(&path));
         assert!(
             !(normalized.as_str().contains('/') && normalized.as_str().contains('\\')),
             "normalizing a missing path mixed separators: {normalized}"

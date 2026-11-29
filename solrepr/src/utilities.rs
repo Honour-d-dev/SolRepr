@@ -23,14 +23,13 @@ pub(crate) fn resolve_path(base: &Utf8Path, rel_path: impl AsRef<Utf8Path>) -> a
     Ok(NormalizedPath::new(resolved_path))
 }
 
-/// Resolves a Solidity import string, checking remappings first, then falling back to relative resolution.
-pub(crate) fn resolve_import(base: &Utf8Path, import_str: &str, remappings: &[Remapping]) -> anyhow::Result<NormalizedPath> {
-    // Relative imports
-    if import_str.starts_with("./") || import_str.starts_with("../") {
-        return resolve_path(base, import_str);
-    }
-
-    let best_match = remappings
+/// The remapping that applies to `import_str` from `base`, if any.
+///
+/// Longest context, then longest prefix: a manifest can declare one prefix twice
+/// with different targets — Foundry's are relative to the package root and may
+/// miss the installed layout, while the resolver found the real one.
+pub(crate) fn remapping_for<'a>(import_str: &str, base: &Utf8Path, remappings: &'a [Remapping]) -> Option<&'a Remapping> {
+    remappings
         .iter()
         .filter(|remapping| {
             import_str.starts_with(&remapping.prefix) && remapping.context.as_ref().is_none_or(|context| base.starts_with(context))
@@ -39,13 +38,19 @@ pub(crate) fn resolve_import(base: &Utf8Path, import_str: &str, remappings: &[Re
             (
                 remapping.context.as_ref().map_or(0, |context| context.as_str().len()),
                 remapping.prefix.len(),
-                // A manifest can declare one prefix twice with different targets — Foundry's are relative to
-                // the package root and may miss the installed layout, while the resolver found the real one.
                 remapping.target.is_dir(),
             )
-        });
+        })
+}
 
-    if let Some(remapping) = best_match {
+/// Resolves a Solidity import string, checking remappings first, then falling back to relative resolution.
+pub(crate) fn resolve_import(base: &Utf8Path, import_str: &str, remappings: &[Remapping]) -> anyhow::Result<NormalizedPath> {
+    // Relative imports
+    if import_str.starts_with("./") || import_str.starts_with("../") {
+        return resolve_path(base, import_str);
+    }
+
+    if let Some(remapping) = remapping_for(import_str, base, remappings) {
         let suffix = &import_str[remapping.prefix.len()..];
         return Ok(NormalizedPath::new(remapping.target.join(suffix)));
     }
@@ -236,7 +241,7 @@ mod tests {
 
         let base = root.join("Main.sol");
         let resolved = resolve_import(&base, "@oz/Dependency.sol", &remappings).expect("resolves");
-        assert_eq!(resolved, crate::paths::normalize_path(&root.join("Dependency.sol")));
+        assert_eq!(resolved, crate::paths::normalize(&root.join("Dependency.sol")));
     }
 
     #[test]
@@ -321,22 +326,22 @@ mod tests {
         let import = "@openzeppelin/contracts/token/ERC721/IERC721.sol";
 
         let nested = resolve_import(
-            &Utf8PathBuf::from("/workspace/lib/openzeppelin-contracts-upgradeable/contracts/ERC721.sol"),
+            &NormalizedPath::new("/workspace/lib/openzeppelin-contracts-upgradeable/contracts/ERC721.sol"),
             import,
             &remappings,
         )
         .unwrap();
         assert_eq!(
             nested,
-            Utf8PathBuf::from(
+            NormalizedPath::new(
                 "/workspace/lib/openzeppelin-contracts-upgradeable/lib/openzeppelin-contracts/contracts/token/ERC721/IERC721.sol"
             )
         );
 
-        let root = resolve_import(&Utf8PathBuf::from("/workspace/src/MyNFT.sol"), import, &remappings).unwrap();
+        let root = resolve_import(&NormalizedPath::new("/workspace/src/MyNFT.sol"), import, &remappings).unwrap();
         assert_eq!(
             root,
-            Utf8PathBuf::from("/workspace/lib/openzeppelin-contracts/contracts/token/ERC721/IERC721.sol")
+            NormalizedPath::new("/workspace/lib/openzeppelin-contracts/contracts/token/ERC721/IERC721.sol")
         );
     }
 }

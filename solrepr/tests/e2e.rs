@@ -11,8 +11,7 @@ use std::time::Duration;
 
 use lsp_server::{Connection, Message, Notification, Request, RequestId, Response};
 use lsp_types::{
-    DidChangeWatchedFilesRegistrationOptions, GlobPattern, PublishDiagnosticsParams,
-    RegistrationParams, UnregistrationParams, Url,
+    DidChangeWatchedFilesRegistrationOptions, GlobPattern, PublishDiagnosticsParams, RegistrationParams, UnregistrationParams, Url,
 };
 use serde_json::{Value, json};
 use solrepr::lsp::LspServer;
@@ -24,9 +23,7 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 const SOURCE: &str = include_str!("../fixtures/e2e/src/E2e.sol");
 
 fn fixture_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("fixtures")
-        .join("e2e")
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures").join("e2e")
 }
 
 fn document_uri() -> Url {
@@ -89,8 +86,7 @@ impl Server {
     fn start_with(params: Value) -> Server {
         let (server_connection, client) = Connection::memory();
         let thread = std::thread::spawn(move || {
-            let (server, receiver) =
-                LspServer::new(server_connection).expect("initialize handshake");
+            let (server, receiver) = LspServer::new(server_connection).expect("initialize handshake");
             // An `exit` without `shutdown` is a protocol error, which is the
             // server's business, not this test's.
             let _ = server.run(receiver);
@@ -112,10 +108,7 @@ impl Server {
     fn notify(&self, method: &str, params: Value) {
         self.client
             .sender
-            .send(Message::Notification(Notification::new(
-                method.to_string(),
-                params,
-            )))
+            .send(Message::Notification(Notification::new(method.to_string(), params)))
             .expect("send notification");
     }
 
@@ -124,21 +117,13 @@ impl Server {
         self.next_id += 1;
         self.client
             .sender
-            .send(Message::Request(Request::new(
-                id.into(),
-                method.to_string(),
-                params,
-            )))
+            .send(Message::Request(Request::new(id.into(), method.to_string(), params)))
             .expect("send request");
 
         loop {
             match self.recv() {
                 Message::Response(response) if response.id == RequestId::from(id) => {
-                    assert!(
-                        response.error.is_none(),
-                        "`{method}` failed: {:?}",
-                        response.error
-                    );
+                    assert!(response.error.is_none(), "`{method}` failed: {:?}", response.error);
                     return response.result.unwrap_or(Value::Null);
                 }
                 other => self.stashed.push(other),
@@ -150,11 +135,7 @@ impl Server {
     /// answered exactly once, so the caller replies.
     fn next_request(&mut self) -> lsp_server::Request {
         loop {
-            let message = match self
-                .stashed
-                .iter()
-                .position(|message| matches!(message, Message::Request(_)))
-            {
+            let message = match self.stashed.iter().position(|message| matches!(message, Message::Request(_))) {
                 Some(index) => self.stashed.remove(index),
                 None => self.recv(),
             };
@@ -200,9 +181,7 @@ impl Server {
     fn next_publish(&mut self, uri: &Url) -> PublishDiagnosticsParams {
         loop {
             let message = match self.stashed.iter().position(|message| match message {
-                Message::Notification(notification) => {
-                    notification.method == "textDocument/publishDiagnostics"
-                }
+                Message::Notification(notification) => notification.method == "textDocument/publishDiagnostics",
                 _ => false,
             }) {
                 Some(index) => self.stashed.remove(index),
@@ -211,8 +190,7 @@ impl Server {
             if let Message::Notification(notification) = message
                 && notification.method == "textDocument/publishDiagnostics"
             {
-                let params: PublishDiagnosticsParams =
-                    serde_json::from_value(notification.params).expect("publishDiagnostics params");
+                let params: PublishDiagnosticsParams = serde_json::from_value(notification.params).expect("publishDiagnostics params");
                 if &params.uri == uri {
                     return params;
                 }
@@ -258,9 +236,11 @@ impl Server {
     fn publish_without(&mut self, uri: &Url, code: &str) -> PublishDiagnosticsParams {
         loop {
             let params = self.next_publish(uri);
-            if !params.diagnostics.iter().any(|diagnostic| {
-                diagnostic.code == Some(lsp_types::NumberOrString::String(code.to_string()))
-            }) {
+            if !params
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == Some(lsp_types::NumberOrString::String(code.to_string())))
+            {
                 return params;
             }
         }
@@ -302,10 +282,7 @@ impl Drop for Server {
         let _ = self
             .client
             .sender
-            .send(Message::Notification(Notification::new(
-                "exit".to_string(),
-                json!(null),
-            )));
+            .send(Message::Notification(Notification::new("exit".to_string(), json!(null))));
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -332,8 +309,7 @@ fn initialize_registers_the_watcher_globs_dynamically() {
     let request = server.next_request();
     assert_eq!(request.method, "client/registerCapability");
 
-    let params: RegistrationParams =
-        serde_json::from_value(request.params).expect("registration params");
+    let params: RegistrationParams = serde_json::from_value(request.params).expect("registration params");
     assert_eq!(params.registrations.len(), 1);
     let registration = &params.registrations[0];
     assert_eq!(registration.method, "workspace/didChangeWatchedFiles");
@@ -427,10 +403,7 @@ fn a_folder_added_mid_session_is_discovered() {
         }),
     );
     let hover = serde_json::to_string(&hover).expect("hover json");
-    assert!(
-        hover.contains("uint256"),
-        "the added folder is indexed: {hover}"
-    );
+    assert!(hover.contains("uint256"), "the added folder is indexed: {hover}");
 }
 
 /// Folder changes in one burst all land. A folder delta cannot collapse to the
@@ -564,8 +537,7 @@ fn a_folder_change_re_registers_its_watchers() {
 
     let added = server.next_request();
     assert_eq!(added.method, "client/registerCapability");
-    let params: RegistrationParams =
-        serde_json::from_value(added.params).expect("registration params");
+    let params: RegistrationParams = serde_json::from_value(added.params).expect("registration params");
     assert!(
         params.registrations[0].id.contains("folder_watch_second"),
         "the added folder's id: {:?}",
@@ -574,8 +546,7 @@ fn a_folder_change_re_registers_its_watchers() {
 
     let removed = server.next_request();
     assert_eq!(removed.method, "client/unregisterCapability");
-    let params: UnregistrationParams =
-        serde_json::from_value(removed.params).expect("unregistration params");
+    let params: UnregistrationParams = serde_json::from_value(removed.params).expect("unregistration params");
     assert!(
         params.unregisterations[0].id.contains("folder_watch_first"),
         "the removed folder's id: {:?}",
@@ -613,10 +584,7 @@ fn a_multi_folder_session_discovers_every_root() {
             }),
         );
         let hover = serde_json::to_string(&hover).expect("hover json");
-        assert!(
-            hover.contains("uint256"),
-            "{file} resolves in its own folder: {hover}"
-        );
+        assert!(hover.contains("uint256"), "{file} resolves in its own folder: {hover}");
     }
 }
 
@@ -639,7 +607,7 @@ fn initialize_advertises_the_protocol_surface() {
     );
     assert_eq!(
         capabilities["completionProvider"]["triggerCharacters"],
-        json!([".", "{", ","])
+        json!([".", "{", ",", "/", "\""])
     );
     assert!(
         capabilities["experimental"]["ignoredRoots"].is_array(),
@@ -677,10 +645,7 @@ fn rename_and_prepare_rename_resolve_through_the_protocol() {
         .as_array()
         .expect("edits");
     assert_eq!(edits.len(), 2, "the declaration and the use: {edit}");
-    assert!(
-        edits.iter().all(|item| item["newText"] == "total"),
-        "{edit}"
-    );
+    assert!(edits.iter().all(|item| item["newText"] == "total"), "{edit}");
 }
 
 /// Hover and goto resolve through the protocol, which means both directions of
@@ -698,10 +663,7 @@ fn hover_and_definition_resolve_through_the_protocol() {
         json!({ "textDocument": { "uri": uri }, "position": position }),
     );
     let hover = serde_json::to_string(&hover).expect("hover json");
-    assert!(
-        hover.contains("uint256"),
-        "hover should name the type: {hover}"
-    );
+    assert!(hover.contains("uint256"), "hover should name the type: {hover}");
 
     let definition = server.request(
         "textDocument/definition",
@@ -735,15 +697,9 @@ fn completion_offers_names_in_scope() {
         }),
     );
     let items = completion["items"].as_array().expect("a completion list");
-    let labels: Vec<&str> = items
-        .iter()
-        .filter_map(|item| item["label"].as_str())
-        .collect();
+    let labels: Vec<&str> = items.iter().filter_map(|item| item["label"].as_str()).collect();
     assert!(labels.contains(&"amount"), "got {labels:?}");
-    assert!(
-        labels.contains(&"x"),
-        "the parameter should be offered: {labels:?}"
-    );
+    assert!(labels.contains(&"x"), "the parameter should be offered: {labels:?}");
 }
 
 /// An edit that breaks the type is published, and closing the document clears
@@ -759,25 +715,15 @@ fn did_change_publishes_diagnostics_and_close_clears_them() {
     server.change(&uri, 2, &broken);
 
     let published = server.publish_with_errors(&uri);
-    assert_eq!(
-        published.version,
-        Some(2),
-        "the publish carries the version"
-    );
+    assert_eq!(published.version, Some(2), "the publish carries the version");
     assert_eq!(
         published.diagnostics[0].range.start.line, 7,
         "the mismatch is on the `return` line: {published:#?}"
     );
 
-    server.notify(
-        "textDocument/didClose",
-        json!({ "textDocument": { "uri": uri } }),
-    );
+    server.notify("textDocument/didClose", json!({ "textDocument": { "uri": uri } }));
     let cleared = server.next_publish(&uri);
-    assert!(
-        cleared.diagnostics.is_empty(),
-        "closing must clear the published set: {cleared:#?}"
-    );
+    assert!(cleared.diagnostics.is_empty(), "closing must clear the published set: {cleared:#?}");
 }
 
 /// `shutdown` answers and `exit` ends the loop, so the server thread joins.
@@ -838,9 +784,7 @@ fn code_count(params: &PublishDiagnosticsParams, code: &str) -> usize {
     params
         .diagnostics
         .iter()
-        .filter(|diagnostic| {
-            diagnostic.code == Some(lsp_types::NumberOrString::String(code.to_string()))
-        })
+        .filter(|diagnostic| diagnostic.code == Some(lsp_types::NumberOrString::String(code.to_string())))
         .count()
 }
 
@@ -857,10 +801,7 @@ fn a_watched_change_does_not_overwrite_an_open_document() {
     // The buffer declares `amount`; the file on disk does not.
     server.open_with(&uri, "contract A {\n    uint256 amount;\n}\n");
 
-    server.notify(
-        "workspace/didChangeWatchedFiles",
-        json!({ "changes": [{ "uri": uri, "type": 2 }] }),
-    );
+    server.notify("workspace/didChangeWatchedFiles", json!({ "changes": [{ "uri": uri, "type": 2 }] }));
 
     // The request is handled after the notification, and the hover reads the
     // buffer: if the disk text had been applied, `amount` would not exist.
@@ -872,10 +813,7 @@ fn a_watched_change_does_not_overwrite_an_open_document() {
         }),
     );
     let hover = serde_json::to_string(&hover).expect("hover json");
-    assert!(
-        hover.contains("uint256"),
-        "the open document keeps the client's text: {hover}"
-    );
+    assert!(hover.contains("uint256"), "the open document keeps the client's text: {hover}");
 }
 
 /// A file appearing inside a known root is a single-path operation: the
@@ -891,10 +829,7 @@ fn a_watched_file_creation_resolves_an_import() {
     server.open_with(&uri, "import \"./B.sol\";\ncontract A {}\n");
 
     let published = server.publish_with_errors(&uri);
-    assert!(
-        has_code(&published, "UnresolvedImport"),
-        "B does not exist yet: {published:#?}"
-    );
+    assert!(has_code(&published, "UnresolvedImport"), "B does not exist yet: {published:#?}");
 
     tree.write("src/B.sol", "contract B {}\n");
     server.notify(
@@ -921,10 +856,7 @@ fn a_watched_file_creation_resolves_an_import() {
 fn a_watched_manifest_rediscovers_the_workspace() {
     let tree = TempTree::new("watcher_manifest");
     tree.write("foundry.toml", "[profile.default]\n");
-    tree.write(
-        "src/A.sol",
-        "import \"../lib/dep/Dep.sol\";\ncontract A {}\n",
-    );
+    tree.write("src/A.sol", "import \"../lib/dep/Dep.sol\";\ncontract A {}\n");
 
     let mut server = Server::start_at(tree.root.clone());
     let uri = Url::from_file_path(tree.root.join("src/A.sol")).expect("A uri");
@@ -961,8 +893,7 @@ fn a_watched_manifest_rediscovers_the_workspace() {
 /// abandoned pass left the worker's root set where the applied diff put it.
 #[test]
 fn a_burst_of_manifest_events_is_one_rediscovery() {
-    const IMPORTS: &str =
-        "import \"../lib/one/One.sol\";\nimport \"../lib/two/Two.sol\";\ncontract A {}\n";
+    const IMPORTS: &str = "import \"../lib/one/One.sol\";\nimport \"../lib/two/Two.sol\";\ncontract A {}\n";
 
     let tree = TempTree::new("watcher_coalesce");
     tree.write("foundry.toml", "[profile.default]\n");
@@ -987,10 +918,7 @@ fn a_burst_of_manifest_events_is_one_rediscovery() {
     loop {
         let published = server.next_publish(&uri);
         let remaining = code_count(&published, "UnresolvedImport");
-        assert!(
-            remaining > 0,
-            "one root cannot resolve both imports: {published:#?}"
-        );
+        assert!(remaining > 0, "one root cannot resolve both imports: {published:#?}");
         if remaining == 1 {
             break;
         }
@@ -1050,8 +978,5 @@ fn a_reload_that_removes_a_root_clears_an_open_document_under_it() {
     );
 
     let cleared = server.publish_empty(&uri);
-    assert!(
-        cleared.diagnostics.is_empty(),
-        "the removed document is cleared: {cleared:#?}"
-    );
+    assert!(cleared.diagnostics.is_empty(), "the removed document is cleared: {cleared:#?}");
 }

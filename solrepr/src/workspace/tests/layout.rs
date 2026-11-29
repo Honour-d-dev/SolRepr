@@ -1,7 +1,6 @@
 use crate::paths::NormalizedPath;
 use crate::workspace::Remapping;
 use crate::workspace::layout::{merge_remappings, owner_remappings};
-use camino::Utf8Path;
 
 #[test]
 fn root_remappings_override_dependency_duplicates_and_keep_dependency_only_prefixes() {
@@ -40,24 +39,14 @@ fn dependency_remappings_come_from_the_nearest_enclosing_package() {
     };
     let owners = vec![
         (NormalizedPath::new("/mono"), vec![remapping("root/")]),
-        (
-            NormalizedPath::new("/mono/packages/a"),
-            vec![remapping("a/")],
-        ),
-        (
-            NormalizedPath::new("/mono/packages/b"),
-            vec![remapping("b/")],
-        ),
+        (NormalizedPath::new("/mono/packages/a"), vec![remapping("a/")]),
+        (NormalizedPath::new("/mono/packages/b"), vec![remapping("b/")]),
     ];
     let fallback = vec![remapping("fallback/")];
 
-    let a = owner_remappings(Utf8Path::new("/mono/packages/a/lib/x"), &owners, &fallback);
-    let b = owner_remappings(Utf8Path::new("/mono/packages/b/lib/x"), &owners, &fallback);
-    let hoisted = owner_remappings(
-        Utf8Path::new("/elsewhere/node_modules/x"),
-        &owners,
-        &fallback,
-    );
+    let a = owner_remappings(&NormalizedPath::new("/mono/packages/a/lib/x"), &owners, &fallback);
+    let b = owner_remappings(&NormalizedPath::new("/mono/packages/b/lib/x"), &owners, &fallback);
+    let hoisted = owner_remappings(&NormalizedPath::new("/elsewhere/node_modules/x"), &owners, &fallback);
 
     assert_eq!(a[0].prefix, "a/");
     assert_eq!(b[0].prefix, "b/");

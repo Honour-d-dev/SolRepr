@@ -8,11 +8,11 @@ use crate::ast::{
 use crate::hir::body_map::{BodyOwnerId, Local, LocalId};
 use crate::hir::builtins::ParamSchema;
 use crate::hir::exprs::{Expr, ExprId, Literal};
-use crate::hir::item_data::{EnumData, Field, FieldId, SemanticId, VarData, VariantId};
+use crate::hir::item_data::{EnumData, Field, FieldId, FunctionData, OverrideSpecifier, SemanticId, VarData, VariantId};
 use crate::hir::resolution::{Callable, Resolution};
 use crate::hir::syntax_store::SyntaxStore;
 use crate::hir::syntax_store::semantic_at;
-use crate::hir::types::{Location, Mutability, RefKind, Ty, TyKind, TyName, VariableKind, Visibility};
+use crate::hir::types::{Location, RefKind, Ty, TyKind, TyName, VariableKind, Visibility};
 use crate::ir::def_map::DefId;
 use crate::paths::NormalizedPath;
 use crate::salsa::hir_db::container_at;
@@ -290,7 +290,7 @@ impl<'db> Hover<'db> {
         format!("{signature} = {}", Self::strip_comments(source))
     }
 
-    fn hover_function(&self, fn_id: &FunctionId) -> anyhow::Result<String> {
+    pub(crate) fn hover_function(&self, fn_id: &FunctionId) -> anyhow::Result<String> {
         let fn_data = self.db.function_data(*fn_id);
         let params = fn_data
             .args
@@ -317,28 +317,67 @@ impl<'db> Hover<'db> {
             format!(" returns ({ret})")
         };
         let doc = self.db.docs(DefId::Function(*fn_id));
+        let specifiers = self.header_specifiers(*fn_id, &fn_data);
         let sig = match fn_data.kind {
-            FunctionKind::Regular => format!(
-                "function {}({params}) {} {}{ret_str}",
-                fn_data.name,
-                fn_data.vis.as_str(),
-                fn_data.mutability.as_str()
-            ),
-            FunctionKind::Constructor => format!("constructor({params}) {} {}", fn_data.vis.as_str(), fn_data.mutability.as_str()),
-            FunctionKind::Fallback => {
-                let mutability = if fn_data.mutability == Mutability::Payable {
-                    "payable "
-                } else {
-                    Default::default()
-                };
-                format!("fallback({params}) external {mutability}{ret_str}")
-            }
+            FunctionKind::Regular => format!("function {}({params}) {specifiers}{ret_str}", fn_data.name),
+            FunctionKind::Constructor => format!("constructor({params}) {specifiers}"),
+            FunctionKind::Fallback => format!("fallback({params}) {specifiers}{ret_str}"),
             FunctionKind::Receive => "receive() external payable".to_string(),
         };
         Ok(Self::format_with_doc(&sig, doc))
     }
 
-    fn hover_modifier(&self, mod_id: &ModifierId) -> anyhow::Result<String> {
+    /// The header between the parameter list and `returns`, in source order:
+    /// visibility, mutability, `virtual`, `override(…)`, then modifier
+    /// invocations. Parts are joined rather than formatted into fixed slots, so
+    /// an absent mutability leaves no double space.
+    fn header_specifiers(&self, fn_id: FunctionId, data: &FunctionData) -> String {
+        let mut parts = vec![data.vis.as_str().to_owned()];
+        if !data.mutability.as_str().is_empty() {
+            parts.push(data.mutability.as_str().to_owned());
+        }
+        parts.extend(Self::inheritance_specifiers(
+            data.is_virtual,
+            data.override_specifier.as_ref(),
+            &data.syntax_store,
+        ));
+        // The invocation's own source is the faithful text — `onlyOwner`,
+        // `onlyOwner(1)`, `Base(1)` — with no expression-to-source renderer.
+        let def = DefId::Function(fn_id);
+        let ast = self.db.ast(def.file());
+        let source = ast.source();
+        let ranges = self.db.source_map(def);
+        for &modifier in &data.modifiers {
+            if let Some(range) = ranges.expr_ranges.get(modifier) {
+                parts.push(source[range.start as usize..range.end as usize].trim().to_owned());
+            }
+        }
+        parts.join(" ")
+    }
+
+    /// `virtual` and `override(…)`, the specifiers functions and modifiers share.
+    fn inheritance_specifiers(is_virtual: bool, specifier: Option<&OverrideSpecifier>, store: &SyntaxStore) -> Vec<String> {
+        let mut parts = Vec::new();
+        if is_virtual {
+            parts.push("virtual".to_owned());
+        }
+        if let Some(specifier) = specifier {
+            parts.push(match specifier {
+                OverrideSpecifier::Bare => "override".to_owned(),
+                OverrideSpecifier::List { paths } => {
+                    let names: Vec<String> = paths
+                        .iter()
+                        .filter_map(|path| path.ty_ref)
+                        .map(|ty_ref| store.types[ty_ref].to_string(&store.types))
+                        .collect();
+                    format!("override({})", names.join(", "))
+                }
+            });
+        }
+        parts
+    }
+
+    pub(crate) fn hover_modifier(&self, mod_id: &ModifierId) -> anyhow::Result<String> {
         let mod_data = self.db.modifier_data(*mod_id);
         let params = mod_data
             .parameters
@@ -349,8 +388,13 @@ impl<'db> Hover<'db> {
             })
             .collect::<Vec<_>>()
             .join(", ");
+        let specifiers = Self::inheritance_specifiers(mod_data.is_virtual, mod_data.override_specifier.as_ref(), &mod_data.syntax_store);
         let doc = self.db.docs(DefId::Modifier(*mod_id));
-        let sig = format!("modifier {}({params})", mod_data.name);
+        let sig = if specifiers.is_empty() {
+            format!("modifier {}({params})", mod_data.name)
+        } else {
+            format!("modifier {}({params}) {}", mod_data.name, specifiers.join(" "))
+        };
         Ok(Self::format_with_doc(&sig, doc))
     }
 

@@ -256,3 +256,83 @@ fn enum_variant_hover_names_the_qualified_member() {
     assert!(hover.contains("Status.Active"), "{hover}");
     assert!(!hover.contains("enum variant"), "{hover}");
 }
+
+fn function_hover(source: &str, name: &str) -> String {
+    let (db, file) = make_test_db(source);
+    let fn_id = db
+        .file_def_map(file)
+        .defs
+        .keys()
+        .find_map(|def| match def {
+            DefId::Function(id) if db.function_data(*id).name == name => Some(*id),
+            _ => None,
+        })
+        .expect("fixture declares the function");
+    Hover { db: &db }.hover_function(&fn_id).expect("hover")
+}
+
+/// The header renders in source order: visibility, mutability, `virtual`,
+/// `override(…)`, then modifier invocations.
+#[test]
+fn function_hover_renders_header_specifiers_in_source_order() {
+    let hover = function_hover(
+        "interface I { function f() external; } \
+         contract C { modifier onlyOwner() { _; } \
+         function probe() public payable virtual override(I) onlyOwner returns (uint256) { return 1; } }",
+        "probe",
+    );
+    assert!(
+        hover.contains("function probe() public payable virtual override(I) onlyOwner returns (uint256)"),
+        "{hover}"
+    );
+}
+
+/// A base constructor call is a modifier invocation, so it shows up in the
+/// constructor's header.
+#[test]
+fn constructor_hover_renders_base_constructor_calls() {
+    let (db, file) = make_test_db("contract Base { constructor(uint256 seed) {} } contract C is Base { constructor() Base(1) {} }");
+    let contract = db
+        .file_def_map(file)
+        .defs
+        .keys()
+        .find_map(|def| match def {
+            DefId::Contract(id) if db.contract_data(*id).name == "C" => Some(*id),
+            _ => None,
+        })
+        .expect("fixture declares C");
+    let constructor = db.contract_data(contract).constructor.expect("C has a constructor");
+    let hover = Hover { db: &db }.hover_function(&constructor).expect("hover");
+    assert!(hover.contains("constructor()"), "{hover}");
+    assert!(hover.contains("Base(1)"), "{hover}");
+}
+
+/// Modifiers carry the same `virtual`/`override` specifiers as functions.
+#[test]
+fn modifier_hover_renders_virtual_and_override() {
+    let (db, file) = make_test_db("contract C { modifier probe() virtual { _; } }");
+    let modifier = db
+        .file_def_map(file)
+        .defs
+        .keys()
+        .find_map(|def| match def {
+            DefId::Modifier(id) if db.modifier_data(*id).name == "probe" => Some(*id),
+            _ => None,
+        })
+        .expect("fixture declares probe");
+    let hover = Hover { db: &db }.hover_modifier(&modifier).expect("hover");
+    assert!(hover.contains("modifier probe() virtual"), "{hover}");
+
+    let (db, file) = make_test_db("contract A { modifier probe() virtual { _; } } contract C is A { modifier probe() override { _; } }");
+    let modifier = db
+        .file_def_map(file)
+        .defs
+        .keys()
+        .find_map(|def| match def {
+            DefId::Modifier(id) if db.modifier_data(*id).override_specifier.is_some() => Some(*id),
+            _ => None,
+        })
+        .expect("fixture overrides probe");
+    let hover = Hover { db: &db }.hover_modifier(&modifier).expect("hover");
+    assert!(hover.contains("modifier probe() override"), "{hover}");
+}

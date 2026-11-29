@@ -41,7 +41,8 @@
         ],
         "extensions": [
           ".sol"
-        ]
+        ],
+        "configuration": "./language-configuration.json"
       }
     ],
     "commands": [

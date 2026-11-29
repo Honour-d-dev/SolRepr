@@ -11,7 +11,7 @@ use crate::hir::types::Primitive;
 use crate::ir::def_map::DefId;
 use crate::ir::item_tree::ItemId;
 use crate::paths::NormalizedPath;
-use crate::salsa::hir_db::{container_at, def_name};
+use crate::salsa::hir_db::def_name;
 use crate::salsa::root_db::def_range;
 use crate::salsa::{Db, File, HirDb, RootDb};
 
@@ -55,7 +55,7 @@ pub(crate) fn locate(db: &Db, path: &NormalizedPath, position: Position) -> Opti
     }
     let (file, offset) = db.convert(path, position)?;
     let node = db.named_node_at(file, offset)?;
-    let def = container_at(db, file, offset)?;
+    let def = db.enclosing_container(node.node(), file)?;
     let range = NodeRange::from(&node.node());
     let editable = matches!(node.node().kind_id().into(), NodeKind::IDENTIFIER | NodeKind::ENUM_VALUE);
     editable.then_some((def, range))

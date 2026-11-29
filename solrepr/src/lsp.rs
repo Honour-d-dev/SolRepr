@@ -72,7 +72,7 @@ impl LspServer {
                     work_done_progress_options: Default::default(),
                 })),
                 completion_provider: Some(CompletionOptions {
-                    trigger_characters: Some(vec![".".to_string(), "{".to_string(), ",".to_string()]),
+                    trigger_characters: Some([".", "{", ",", "/", "\""].map(str::to_string).to_vec()),
                     resolve_provider: Some(false),
                     ..Default::default()
                 }),

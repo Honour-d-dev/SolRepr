@@ -268,6 +268,10 @@ impl Db {
         path
     }
 
+    pub fn enclosing_container(&self, node: Node, file: File) -> Option<DefId> {
+        self.enclosing_containers(node, file).into_iter().last()
+    }
+
     /// Apply a file change event to the database.
     ///
     /// This function handles the case where a file is created, updated, or removed.
