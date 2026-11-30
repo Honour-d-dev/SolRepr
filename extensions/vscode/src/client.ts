@@ -93,8 +93,12 @@ function findDevBuild(context: vscode.ExtensionContext): string | undefined {
 
 ///@notice Resolves the server binary: explicit setting, a development build in a
 /// development host, bundled copy, PATH, then the cargo bin directory. Throws
-/// with instructions when none is found.
-export function resolveServerPath(context: vscode.ExtensionContext): ResolvedServer {
+/// with instructions when none is found. Version skew is reported after the
+/// handshake, not here, so an out-of-date binary still starts and can say so.
+function resolveServerPath(context: vscode.ExtensionContext): ResolvedServer {
+    const version = context.extension.packageJSON.version as string;
+    const executable = executableName();
+
     const configuredPath = vscode.workspace
         .getConfiguration("solrepr")
         .get<string>("serverPath");
@@ -113,28 +117,23 @@ export function resolveServerPath(context: vscode.ExtensionContext): ResolvedSer
     const key = platformKey();
     if (key) {
         const bundled = context.asAbsolutePath(
-            path.join("bin", key, executableName()),
+            path.join("bin", key, executable),
         );
         if (fs.existsSync(bundled)) {
             return { path: bundled, source: "bundled" };
         }
     }
 
-    const onPath = findOnPath(executableName());
-    if (onPath) {
-        return { path: onPath, source: "path" };
+    const onPath = findOnPath(executable);
+    const fallback = onPath ?? findInCargoBin(executable);
+    if (fallback) {
+        return { path: fallback, source: onPath ? "path" : "cargo" };
     }
 
-    const inCargoBin = findInCargoBin(executableName());
-    if (inCargoBin) {
-        return { path: inCargoBin, source: "cargo" };
-    }
-
-    const version = context.extension.packageJSON.version;
     throw new Error(
         isDev
-            ? `solrepr binary not found. Run \`cargo build\` at the repo root, set "solrepr.serverPath", or put "${executableName()}" on PATH.`
-            : `solrepr has no binary for ${platformKey() ?? process.platform}, and no ${executableName()} on PATH or in ~/.cargo/bin.\n\nBuild the server from source:\n\ncargo install --git https://github.com/Honour-d-dev/SolRepr --tag v${version} --locked\n\nThis needs Rust (https://rustup.rs); the binary lands in ~/.cargo/bin, which SolRepr probes directly. Or set "solrepr.serverPath".`,
+            ? `solrepr binary not found. Run \`cargo build\` at the repo root, set "solrepr.serverPath", or put "${executable}" on PATH.`
+            : `solrepr has no binary for ${key ?? process.platform}, and no ${executable} on PATH or in ~/.cargo/bin.\n\nInstall the platform package for this machine, or build the server from source:\n\ncargo install --git https://github.com/Honour-d-dev/SolRepr --tag v${version} --locked\n\nThis needs Rust (https://rustup.rs); the binary lands in ~/.cargo/bin, which SolRepr probes directly. Or set "solrepr.serverPath".`,
     );
 }
 
@@ -151,6 +150,30 @@ function asLogChannel(channel: vscode.OutputChannel): vscode.LogOutputChannel {
         info: line,
         warn: line,
         error: line,
+    });
+}
+
+/// Warn when the server build version does not match the installed extension version.
+function warnOnVersionSkew(
+    context: vscode.ExtensionContext,
+    resolved: ResolvedServer,
+    serverVersion: string | undefined,
+    channels: ClientChannels,
+): void {
+    const extensionVersion = context.extension.packageJSON.version as string;
+    if (serverVersion === extensionVersion) {
+        return;
+    }
+
+    const message = `SolRepr ${serverVersion ?? "unknown version"} at ${resolved.path} (${resolved.source}) does not match extension ${extensionVersion}.`;
+    channels.output.appendLine(message);
+    if (context.extensionMode === vscode.ExtensionMode.Development) {
+        return;
+    }
+    void vscode.window.showWarningMessage(message, "Show Output").then((choice) => {
+        if (choice) {
+            channels.output.show();
+        }
     });
 }
 
@@ -225,8 +248,14 @@ export async function startClient(
                   ? Trace.Messages
                   : Trace.Off;
         await client.setTrace(traceLevel);
-        channels.output.appendLine(`SolRepr started: ${serverPath}`);
+        // The handshake is the first moment the server's own version is known,
+        // and the only place it can be compared with the manifest's.
+        const serverVersion = client.initializeResult?.serverInfo?.version;
+        channels.output.appendLine(
+            `SolRepr started: ${serverPath} (${resolved.source}), server version ${serverVersion ?? "unknown"}`,
+        );
         channels.output.appendLine(`Server env RUST_LOG=${env.RUST_LOG}`);
+        warnOnVersionSkew(context, resolved, serverVersion, channels);
         return client;
     } catch (error) {
         const msg = `Failed to start SolRepr: ${String(error)}`;

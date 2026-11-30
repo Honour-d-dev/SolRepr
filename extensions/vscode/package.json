@@ -27,8 +27,12 @@
   "categories": [
     "Programming Languages"
   ],
+  "extensionPack": [
+    "tintinweb.vscode-solidity-language"
+  ],
   "activationEvents": [
-    "workspaceContains:**/*.sol"
+    "workspaceContains:**/*.sol",
+    "onLanguage:solidity"
   ],
   "main": "./out/extension.js",
   "contributes": {
