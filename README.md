@@ -40,8 +40,8 @@ in projects `solc` was never configured for.
 
 See [VS Code extension README](extensions/vscode/README.md#features).
 hover (including `@inheritdoc` and rendered NatSpec), go to definition, find references, rename,
-completion (context-aware, members, builtins, named arguments, imports, override lists), and
-diagnostics.
+completion (context-aware, members, builtins, named arguments, imports, override lists), outline,
+folding, editor configuration, and diagnostics.
 
 ## Capabilities
 
@@ -51,13 +51,16 @@ diagnostics.
 | Go to definition | Supported |
 | Find references: workspace-wide, across imports and dependency roots | Supported |
 | Rename: declarations and every reference, with `prepareRename` | Supported |
+| Outline: document symbols, nested by container, in source order | Supported |
+| Folding: declarations, statement blocks, import lists, multi-line comments | Supported |
+| Editor configuration: comments, brackets, auto-closing and surrounding pairs | Supported |
 | Completion: context-aware (expressions, types, headers, inheritance, `emit`/`revert`, declaration slots), members, inherited, builtins, `using for`, call options | Supported |
 | Completion: import symbols (with re-exports), import paths (with remappings), `override(…)` bases | Supported |
 | Diagnostics: push, real-time | Supported |
 | Foundry / Hardhat / npm workspace discovery | Supported |
 | Hybrid Foundry + Hardhat projects | Supported |
 | `solc` completeness layer | Planned |
-| Signature help, document/workspace symbols, semantic tokens, syntax highlighting | Planned |
+| Signature help, workspace symbols, semantic tokens, syntax highlighting | Planned |
 
 ## Status
 

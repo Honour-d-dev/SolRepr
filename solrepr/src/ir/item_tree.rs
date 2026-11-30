@@ -5,13 +5,9 @@ use triomphe::Arc;
 use rustc_hash::FxHashMap;
 use smol_str::SmolStr as Name;
 
-use crate::ast::{
-    self, Ast, AstId, AstIdMap, ErasedAstId, FunctionKind, HasMembers, HasName, ImportKind,
-    ToAstNode,
-};
+use crate::ast::{self, Ast, AstId, AstIdMap, AstNode, ErasedAstId, FunctionKind, HasMembers, HasName, ImportKind, ToAstNode};
 use crate::hir::types::{Mutability, VariableKind, Visibility};
 use crate::salsa::{File, RootDb};
-
 
 /// useful for pattern matching out of items to retain type info.
 /// similar to ast::Item, but on the id level.
@@ -52,6 +48,13 @@ impl ItemId {
             ItemId::Error(id) => id.erase(),
             ItemId::Modifier(id) => id.erase(),
         }
+    }
+
+    /// The declaration node this item was lowered from — the direction opposite
+    /// to `Lowerer`. An item carries a name and its nesting but no range, so a
+    /// capability that renders a span comes back to the AST for it.
+    pub fn node(self, db: &dyn RootDb, file: File) -> Option<AstNode> {
+        db.ast_id_map(file).get_node(&db.root(file), self.erased())
     }
 }
 
@@ -130,9 +133,7 @@ impl Lowerer {
                     let Some(id) = self.ast_id_map.id(&u) else {
                         continue;
                     };
-                    let using = Using {
-                        is_global: u.is_global(),
-                    };
+                    let using = Using { is_global: u.is_global() };
                     self.data.insert(id.erase(), Item::Using(using));
                     self.top_level.push(ItemId::Using(id));
                 }
@@ -261,9 +262,7 @@ impl Lowerer {
                     let Some(id) = self.ast_id_map.id(&u) else {
                         continue;
                     };
-                    let using = Using {
-                        is_global: u.is_global(),
-                    };
+                    let using = Using { is_global: u.is_global() };
                     result.push(ItemId::Using(id));
                     self.data.insert(id.erase(), Item::Using(using));
                 }

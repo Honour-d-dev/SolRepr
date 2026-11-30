@@ -600,6 +600,8 @@ fn initialize_advertises_the_protocol_surface() {
     );
     assert_eq!(capabilities["hoverProvider"], json!(true));
     assert_eq!(capabilities["definitionProvider"], json!(true));
+    assert_eq!(capabilities["documentSymbolProvider"], json!(true));
+    assert_eq!(capabilities["foldingRangeProvider"], json!(true));
     assert_eq!(
         capabilities["renameProvider"]["prepareProvider"],
         json!(true),
@@ -646,6 +648,33 @@ fn rename_and_prepare_rename_resolve_through_the_protocol() {
         .expect("edits");
     assert_eq!(edits.len(), 2, "the declaration and the use: {edit}");
     assert!(edits.iter().all(|item| item["newText"] == "total"), "{edit}");
+}
+
+/// The outline and the folds answer over the protocol, so the dispatch arms and
+/// the ranges both hold end to end.
+#[test]
+fn symbols_and_folding_resolve_through_the_protocol() {
+    let mut server = Server::start();
+    let uri = document_uri();
+    server.open(&uri);
+
+    let outline = server.request("textDocument/documentSymbol", json!({ "textDocument": { "uri": uri } }));
+    let outline = outline.as_array().expect("a hierarchical outline");
+    assert_eq!(outline.len(), 1, "the contract: {outline:?}");
+    assert_eq!(outline[0]["name"], json!("E2e"));
+    assert_eq!(outline[0]["kind"], json!(5), "`SymbolKind::CLASS`: {outline:?}");
+
+    let members = outline[0]["children"].as_array().expect("the contract's members");
+    let names: Vec<_> = members.iter().map(|member| member["name"].as_str().unwrap_or_default()).collect();
+    assert_eq!(names, ["amount", "add"], "{outline:?}");
+
+    let folds = server.request("textDocument/foldingRange", json!({ "textDocument": { "uri": uri } }));
+    let folds = folds.as_array().expect("folding ranges");
+    let lines: Vec<_> = folds
+        .iter()
+        .map(|fold| (fold["startLine"].as_u64(), fold["endLine"].as_u64()))
+        .collect();
+    assert_eq!(lines, [(Some(3), Some(9)), (Some(6), Some(8))], "{folds:?}");
 }
 
 /// Hover and goto resolve through the protocol, which means both directions of

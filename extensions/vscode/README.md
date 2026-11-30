@@ -39,6 +39,19 @@ roots and inherited members. The same engine backs rename.
 Rename a declaration and every spelling that denotes it, with `prepareRename` so the editor shows
 the identifier before you commit. Declarations in dependencies stay read-only.
 
+### Editor configuration
+
+Comments toggle, brackets and quotes auto-close, and surrounding pairs work — from
+`language-configuration.json`, contributed with the extension.
+
+### Outline and folding
+
+The outline and breadcrumbs come from the item tree: contracts, interfaces and libraries nest their
+members, structs their fields, enums their values, in source order.
+
+Folding covers declarations, statement blocks, import lists and multi-line comments. It reads the
+syntax tree only, so a file that does not currently parse still folds.
+
 ### Completions
 
 Scope-, type- and member-aware: locals, inherited members, builtins, `using ... for` functions
@@ -102,7 +115,7 @@ framework does — no configuration.
 Planned:
 
 - Signature help
-- Document and workspace symbols
+- Workspace symbols
 - Semantic tokens
 - Syntax highlighting
 - `solc` as a completeness layer — on demand, never per edit

@@ -145,8 +145,11 @@ jobs:
 
             stage="$(mktemp -d)/extension"
             mkdir -p "$stage/bin/$target"
-            cp package.json .vscodeignore LICENSE README.md icon.png "$stage/"
-            cp -R out "$stage/out"
+            "$GITHUB_WORKSPACE/extensions/vscode/node_modules/.bin/vsce" ls --no-dependencies |
+              while IFS= read -r path; do
+                mkdir -p "$stage/$(dirname "$path")"
+                cp "$path" "$stage/$path"
+              done
             cp "$binary" "$stage/bin/$target/$binary_name"
 
             (cd "$stage" && "$GITHUB_WORKSPACE/extensions/vscode/node_modules/.bin/vsce" package --target "$target" ${pre:+"$pre"} --no-dependencies --out "$out/solrepr-${version}-${target}.vsix")
@@ -168,8 +171,13 @@ jobs:
           if [[ "$version" == *-* ]]; then pre="--pre-release"; fi
           stage="$(mktemp -d)/extension"
           mkdir -p "$stage"
-          cp package.json .vscodeignore LICENSE README.md icon.png "$stage/"
-          cp -R out "$stage/out"
+          # Same reason as the platform packages: derive the file set from vsce
+          # so the manifest and the package can't disagree.
+          "$GITHUB_WORKSPACE/extensions/vscode/node_modules/.bin/vsce" ls --no-dependencies |
+            while IFS= read -r path; do
+              mkdir -p "$stage/$(dirname "$path")"
+              cp "$path" "$stage/$path"
+            done
           (cd "$stage" && "$GITHUB_WORKSPACE/extensions/vscode/node_modules/.bin/vsce" package ${pre:+"$pre"} --no-dependencies --out "$out/solrepr-${version}-universal.vsix")
           rm -rf "$(dirname "$stage")"
 
@@ -213,13 +221,4 @@ jobs:
           # for this repository and workflow file.
           for vsix in "$GITHUB_WORKSPACE"/vsix/*.vsix; do
             ./node_modules/.bin/ovsx publish --packagePath "$vsix" --skip-duplicate --trusted-publishing
-          done
-
-      - name: Publish VSIX files to the VS Code Marketplace
-        working-directory: extensions/vscode
-        shell: bash
-        run: |
-          set -euo pipefail
-          for vsix in "$GITHUB_WORKSPACE"/vsix/*.vsix; do
-            ./node_modules/.bin/vsce publish --oidc --packagePath "$vsix" --skip-duplicate
           done

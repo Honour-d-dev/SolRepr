@@ -1,12 +1,14 @@
 #!/usr/bin/env node
-import { copyFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
-import { resolve } from "node:path";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 
 const extensionRoot = resolve(import.meta.dirname, "..");
 const repoRoot = resolve(extensionRoot, "..", "..");
 const npm = process.platform === "win32" ? "npm.cmd" : "npm";
-const npx = process.platform === "win32" ? "npx.cmd" : "npx";
+// The same vsce the workflow runs, run through this node so a Windows shell is not needed.
+const vsce = resolve(extensionRoot, "node_modules", "@vscode", "vsce", "vsce");
 
 function platformKey() {
     if (process.platform === "linux" && process.arch === "x64") {
@@ -40,18 +42,34 @@ if (!existsSync(source)) {
 
 execFileSync(npm, ["run", "compile"], { cwd: extensionRoot, stdio: "inherit" });
 
-const destination = resolve(extensionRoot, "bin", key, executable);
-mkdirSync(resolve(extensionRoot, "bin", key), { recursive: true });
-copyFileSync(source, destination);
-
 const version = JSON.parse(
     readFileSync(resolve(extensionRoot, "package.json"), "utf8"),
 ).version;
 const out = resolve(extensionRoot, `solrepr-${version}-${key}.vsix`);
+
+// Stage the set `vsce ls` reports plus the binary, exactly as CI does. Packaging from the
+// extension root would sweep in whatever a previous run left behind; staging means a local
+// build and a release build contain the same files.
+const listed = execFileSync(
+    process.execPath,
+    [vsce, "ls", "--no-dependencies"],
+    { cwd: extensionRoot, encoding: "utf8" },
+)
+    .split("\n")
+    .filter(Boolean);
+const stage = join(mkdtempSync(join(tmpdir(), "solrepr-vsix-")), "extension");
+for (const path of listed) {
+    const target = resolve(stage, path);
+    mkdirSync(dirname(target), { recursive: true });
+    copyFileSync(resolve(extensionRoot, path), target);
+}
+mkdirSync(resolve(stage, "bin", key), { recursive: true });
+copyFileSync(source, resolve(stage, "bin", key, executable));
+
 execFileSync(
-    npx,
-    ["vsce", "package", "--target", key, "--no-dependencies", "--out", out],
-    { cwd: extensionRoot, stdio: "inherit" },
+    process.execPath,
+    [vsce, "package", "--target", key, "--no-dependencies", "--out", out],
+    { cwd: stage, stdio: "inherit" },
 );
 
 console.log(`packaged ${out}`);

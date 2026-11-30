@@ -1,9 +1,11 @@
 use crate::capabilities::completion::completion;
 use crate::capabilities::definition::definition;
 use crate::capabilities::diagnostics::{DiagnosedFile, DiagnosticRequest, DiagnosticResult, DiagnosticsWorker};
+use crate::capabilities::folding::folding_ranges;
 use crate::capabilities::hover::hover;
 use crate::capabilities::references::references;
 use crate::capabilities::rename::{prepare_rename, rename};
+use crate::capabilities::symbols::document_symbols;
 use crate::capabilities::view_ast::{ViewAstRequest, view_ast};
 use crate::capabilities::view_hir::{ViewHirRequest, view_hir};
 use crate::live_docs::LiveDocs;
@@ -24,14 +26,14 @@ use lsp_types::notification::{
     Notification as LspNotification, PublishDiagnostics,
 };
 use lsp_types::request::{
-    Completion as CompletionRequest, GotoDefinition, HoverRequest, PrepareRenameRequest, References, Rename, Request as LspRequest,
-    Shutdown,
+    Completion as CompletionRequest, DocumentSymbolRequest, FoldingRangeRequest, GotoDefinition, HoverRequest, PrepareRenameRequest,
+    References, Rename, Request as LspRequest, Shutdown,
 };
 use lsp_types::{
     CompletionOptions, Diagnostic as LspDiagnostic, DidChangeTextDocumentParams, DidChangeWatchedFilesParams,
-    DidChangeWorkspaceFoldersParams, DidCloseTextDocumentParams, DidOpenTextDocumentParams, HoverProviderCapability, InitializeParams,
-    InitializeResult, OneOf, PublishDiagnosticsParams, RenameOptions, ServerCapabilities, TextDocumentSyncCapability, TextDocumentSyncKind,
-    WorkspaceFolder, WorkspaceFoldersServerCapabilities, WorkspaceServerCapabilities,
+    DidChangeWorkspaceFoldersParams, DidCloseTextDocumentParams, DidOpenTextDocumentParams, FoldingRangeProviderCapability,
+    HoverProviderCapability, InitializeParams, InitializeResult, OneOf, PublishDiagnosticsParams, RenameOptions, ServerCapabilities,
+    TextDocumentSyncCapability, TextDocumentSyncKind, WorkspaceFolder, WorkspaceFoldersServerCapabilities, WorkspaceServerCapabilities,
 };
 use triomphe::Arc;
 
@@ -66,6 +68,8 @@ impl LspServer {
                 text_document_sync: Some(TextDocumentSyncCapability::Kind(TextDocumentSyncKind::INCREMENTAL)),
                 hover_provider: Some(HoverProviderCapability::Simple(true)),
                 definition_provider: Some(OneOf::Left(true)),
+                document_symbol_provider: Some(OneOf::Left(true)),
+                folding_range_provider: Some(FoldingRangeProviderCapability::Simple(true)),
                 references_provider: Some(OneOf::Left(true)),
                 rename_provider: Some(OneOf::Right(RenameOptions {
                     prepare_provider: Some(true),
@@ -178,6 +182,8 @@ impl LspServer {
         let result = match request.method.as_str() {
             HoverRequest::METHOD => hover(&self.db, request),
             GotoDefinition::METHOD => definition(&self.db, request),
+            DocumentSymbolRequest::METHOD => document_symbols(&self.db, request),
+            FoldingRangeRequest::METHOD => folding_ranges(&self.db, request),
             References::METHOD => references(&self.db, request),
             PrepareRenameRequest::METHOD => prepare_rename(&self.db, request),
             Rename::METHOD => rename(&self.db, request),

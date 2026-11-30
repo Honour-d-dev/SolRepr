@@ -1,4 +1,6 @@
 src/**
+scripts/**
+bin/**
 node_modules/**
 **/*.map
 tsconfig.json

@@ -1,7 +1,9 @@
 mod completion;
 mod diagnostics;
+mod folding;
 mod hover;
 mod identity;
 mod references;
 mod rename;
+mod symbols;
 mod view;
