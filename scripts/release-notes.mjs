@@ -35,12 +35,16 @@ A semantic analyzer and language server for Solidity. Parsing, name resolution a
 inference run in-process, so nothing is compiled and no \`solc\` process runs as you type.
 
 ### What's in this release
-- **Editor configuration** — quotes and brackets auto-close, comments toggle, surrounding pairs
-  work. The config was referenced but missing from the 0.1.2 release.
-- **Outline** — \`textDocument/documentSymbol\`: contracts, interfaces and libraries nest their
-  members, structs their fields, enums their values, in source order. Enabling Breadcrumbs and Ctrl+Shift+O
-- **Folding** — \`textDocument/foldingRange\` over declarations, statement blocks, import lists and
-  multi-line comments.
+- **Named arguments** — the keys of \`f({x: 1})\` and \`S({a: 1})\` now resolve to the parameter, field
+  or call option they name, so hover, definition, references and rename all follow them.
+- **Rename across files** — renaming a parameter edits its named-argument keys in every importing
+  file, not only in the declaration's own file.
+- **Position encoding** — the server negotiates \`utf-8\`, \`utf-16\` or \`utf-32\` with the client
+  instead of assuming \`utf-16\`, so positions stay correct for every client and non-ASCII source.
+- **Dot completion in type paths** — \`Lib.\` offers the prefix's members in parameters, return types,
+  state variables, mapping values, array elements, \`using … for\` and base lists.
+- **position-aware member filtering** — a type position offers only types and a base list only contracts
+  and interfaces, so a prefix's functions no longer crowd the list.
 
 ### VS Code extension
 
