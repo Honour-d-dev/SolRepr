@@ -159,10 +159,19 @@ fn format_param_types(arena: &la_arena::Arena<Local>, ids: &[LocalId], store: &S
 ///
 /// The label shows the unbound parameter list — `name(ty, ty)` — so
 /// overloads stay distinct; `bound` drops the receiver parameters a
-/// `using`-attached function already carries. `insert_text` is a snippet
-/// `name($0)` so the cursor lands inside the parens.
+/// `using`-attached function already carries. A parameterless modifier inserts
+/// its bare name because modifier use sites can omit the list; functions,
+/// events and errors still insert `name()`. A callable with parameters inserts
+/// `name($0)` so the cursor lands inside the list.
 pub(super) fn callable_label_and_insert(db: &Db, def_id: &DefId, name: &str, bound: usize) -> (String, String) {
-    let label = format!("{name}({})", callable_params(db, def_id, bound).unwrap_or_default());
-    let insert_text = format!("{name}($0)");
-    (label, insert_text)
+    let params = callable_params(db, def_id, bound).unwrap_or_default();
+    let insert_text = if params.is_empty() {
+        match def_id {
+            DefId::Modifier(_) => name.to_string(),
+            _ => format!("{name}()"),
+        }
+    } else {
+        format!("{name}($0)")
+    };
+    (format!("{name}({params})"), insert_text)
 }

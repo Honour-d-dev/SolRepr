@@ -1,8 +1,10 @@
 use std::collections::HashSet;
 
 use crate::ast::AstNode;
+use crate::ast::NodeRange;
 use crate::ast::kinds::{FieldKind, NodeKind};
 use crate::hir::exprs::Name;
+use crate::hir::resolution::Resolution;
 use crate::hir::resolver::Resolver;
 use crate::ir::def_map::{DefId, DefNamespace};
 use crate::paths::NormalizedPath;
@@ -52,8 +54,9 @@ pub(crate) enum CompletionContextKind {
     Revert,
     /// A declaration slot: a file or contract body.
     ItemList,
-    /// After a dot: `obj.$0`
-    DotAccess { receiver_node: AstNode },
+    /// After a dot: `obj.$0`, in whatever slot the member expression itself
+    /// occupies — `Lib.|` is a type slot in `Lib.S x`, a value slot in `y = Lib.|`.
+    DotAccess { receiver: NodeRange, filter: CompletionFilter },
     BracedGroup {
         kind: GroupKind,
         callee_node: AstNode,
@@ -68,6 +71,23 @@ pub(crate) enum CompletionContextKind {
     OverrideBases { existing: FxHashSet<Name> },
 }
 
+impl CompletionContextKind {
+    /// The namespace filter this slot accepts, for a position that resolves
+    /// members of its own (`Lib.|`).
+    fn filter(&self) -> CompletionFilter {
+        match self {
+            Self::Type | Self::ItemList => CompletionFilter::TYPES,
+            Self::Modifier => CompletionFilter::MODIFIERS,
+            Self::Constructor => CompletionFilter::CONSTRUCTOR,
+            Self::Inheritance => CompletionFilter::CONTRACTS,
+            Self::Emit => CompletionFilter::EVENTS,
+            Self::Revert => CompletionFilter::ERRORS,
+            Self::None => CompletionFilter::NONE,
+            _ => CompletionFilter::EXPR,
+        }
+    }
+}
+
 /// The two braced forms a call can take.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum GroupKind {
@@ -79,10 +99,12 @@ pub(crate) enum GroupKind {
 }
 
 /// Which declaration namespaces and builtin groups a context accepts.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct CompletionFilter(u8);
 
 impl CompletionFilter {
+    /// A slot that admits no declaration at all — a name slot.
+    const NONE: Self = Self(0);
     pub(crate) const VALUES: Self = Self(1 << 0);
     pub(crate) const TYPES: Self = Self(1 << 1);
     pub(crate) const ERRORS: Self = Self(1 << 2);
@@ -102,13 +124,25 @@ impl CompletionFilter {
     fn accepts(self, def: &DefId, namespace: &DefNamespace) -> bool {
         match namespace {
             DefNamespace::Variables | DefNamespace::Functions => self.has(Self::VALUES),
-            DefNamespace::Types => {
-                self.has(Self::TYPES) || (self.has(Self::CONTRACTS) && matches!(def, DefId::Contract(_) | DefId::Interface(_)))
-            }
+            DefNamespace::Types => self.has(Self::TYPES) || self.accepts_contract(def),
             DefNamespace::Errors => self.has(Self::ERRORS),
             DefNamespace::Events => self.has(Self::EVENTS),
             DefNamespace::Modifiers => self.has(Self::MODIFIERS),
         }
+    }
+
+    /// A member used as a type in a type slot; every other resolution is a value.
+    /// A type slot takes any type, an inheritance list only contracts and
+    /// interfaces — the same rule `accepts` applies to the type namespace.
+    fn accepts_member(self, db: &Db, resolution: &Resolution) -> bool {
+        match resolution {
+            Resolution::Type(ty) => self.has(Self::TYPES) || ty.def_id(db).is_some_and(|def| self.accepts_contract(&def)),
+            _ => self.has(Self::VALUES),
+        }
+    }
+
+    fn accepts_contract(self, def: &DefId) -> bool {
+        self.has(Self::CONTRACTS) && matches!(def, DefId::Contract(_) | DefId::Interface(_))
     }
 }
 
@@ -168,20 +202,26 @@ pub(crate) fn detect_ctx(
     match trigger_kind {
         CompletionTriggerKind::TRIGGER_CHARACTER => match trigger_character {
             // `.` is a member access first and a path separator second.
-            Some(".") => extract_receiver(node)
-                .map(|receiver_node| CompletionContextKind::DotAccess { receiver_node })
-                .or_else(|| import_path_context(node)),
+            Some(".") => dot_access(node, offset).or_else(|| import_path_context(node)),
             Some("/" | "\"") => import_path_context(node),
             Some("{" | ",") => braced_group(node, offset).or_else(|| import_names_context(node, offset)),
             _ => None,
         },
         // Invoked or typed: no trigger signal, so the syntax at the cursor decides.
         CompletionTriggerKind::INVOKED => braced_group(node, offset)
-            .or_else(|| extract_receiver(node).map(|receiver_node| CompletionContextKind::DotAccess { receiver_node }))
+            .or_else(|| dot_access(node, offset))
             .or_else(|| import_path_context(node))
             .or_else(|| context_from_ancestors(node, offset)),
         _ => None,
     }
+}
+
+/// A member access at the cursor, carrying the filter of the slot the member
+/// expression has to land in.
+fn dot_access(node: &AstNode, offset: u32) -> Option<CompletionContextKind> {
+    let receiver = extract_receiver(node, offset)?;
+    let filter = context_from_ancestors(node, offset).unwrap_or(CompletionContextKind::Expr).filter();
+    Some(CompletionContextKind::DotAccess { receiver, filter })
 }
 
 pub(crate) fn complete_at(
@@ -193,19 +233,19 @@ pub(crate) fn complete_at(
 ) -> Vec<LspCompletionItem> {
     match kind {
         CompletionContextKind::None => Vec::new(),
-        CompletionContextKind::Expr => complete_expr(db, resolver, container, offset, CompletionFilter::EXPR),
-        CompletionContextKind::Type => complete_expr(db, resolver, container, offset, CompletionFilter::TYPES),
-        CompletionContextKind::Modifier => complete_expr(db, resolver, container, offset, CompletionFilter::MODIFIERS),
-        CompletionContextKind::Constructor => complete_expr(db, resolver, container, offset, CompletionFilter::CONSTRUCTOR),
-        CompletionContextKind::Inheritance => complete_expr(db, resolver, container, offset, CompletionFilter::CONTRACTS),
-        CompletionContextKind::Emit => complete_expr(db, resolver, container, offset, CompletionFilter::EVENTS),
-        CompletionContextKind::Revert => complete_expr(db, resolver, container, offset, CompletionFilter::ERRORS),
+        kind @ (CompletionContextKind::Expr
+        | CompletionContextKind::Type
+        | CompletionContextKind::Modifier
+        | CompletionContextKind::Constructor
+        | CompletionContextKind::Inheritance
+        | CompletionContextKind::Emit
+        | CompletionContextKind::Revert) => complete_expr(db, resolver, container, offset, kind.filter()),
         CompletionContextKind::ItemList => {
             let mut items = complete_expr(db, resolver, container, offset, CompletionFilter::TYPES);
             items.extend(complete_item_list(container));
             items
         }
-        CompletionContextKind::DotAccess { receiver_node } => complete_dot(db, resolver, container, &receiver_node),
+        CompletionContextKind::DotAccess { receiver, filter } => complete_dot(db, resolver, container, receiver, filter),
         CompletionContextKind::BracedGroup {
             kind,
             callee_node,
@@ -329,6 +369,9 @@ fn context_from_text(text: &str) -> Option<CompletionContextKind> {
         Some("contract" | "interface" | "library") if contains_word(clause, "is") => {
             Some(argument_context(clause, CompletionContextKind::Inheritance))
         }
+        // Before the base list exists there is nothing valid to insert: the next
+        // token is `is`, `{`, or a name of the contract's own.
+        Some("contract" | "interface" | "library") => Some(CompletionContextKind::None),
         Some("using") if contains_word(clause, "for") => Some(CompletionContextKind::Type),
         _ if has_assignment(clause) => Some(CompletionContextKind::Expr),
         _ => None,
