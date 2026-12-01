@@ -17,7 +17,7 @@ use crate::hir::body_map::ByteOffset;
 use crate::ir::def_map::DefId;
 
 use crate::paths::NormalizedPath;
-use crate::utilities::{logger, to_rope_idx};
+use crate::utilities::{Encoding, logger};
 use crate::workspace::diff::WorkspaceDiff;
 use crate::workspace::watch::ChangeEvent;
 use crate::workspace::{LoadedFile, Package, PackageId, Workspace, WorkspaceWithFiles, loader, loader::FileContent};
@@ -81,6 +81,9 @@ pub struct RootSet {
 pub struct Db {
     storage: salsa::Storage<Self>,
     files: Arc<Files>,
+    /// Negotiated with the client at `initialize`, fixed for the session, and the
+    /// rule every wire position on either side of the boundary is read by.
+    encoding: Encoding,
     // Diagnostics introduced worker threads, which means the current incremental parser design
     // will serialize "concurrent" parsing between worker threads performing independent work
     // as each thread will have to block on the mutex to access the parser.
@@ -96,6 +99,7 @@ impl Clone for Db {
         Self {
             storage: self.storage.clone(),
             files: self.files.clone(),
+            encoding: self.encoding,
         }
     }
 }
@@ -118,6 +122,7 @@ impl Db {
         let mut db = Self {
             storage,
             files: Arc::new(Files::default()),
+            encoding: Encoding::default(),
         };
 
         // Seed the singleton inputs
@@ -200,9 +205,26 @@ impl Db {
     pub fn convert(&self, path: &NormalizedPath, position: lsp_types::Position) -> Option<(File, ByteOffset)> {
         let file = self.files.file(path)?;
         let rope = self.rope(file);
-        let char_idx = to_rope_idx(&rope, position);
+        let char_idx = self.encoding.char_index(&rope, position);
         let byte_offset = rope.char_to_byte(char_idx);
         Some((file, byte_offset as u32))
+    }
+
+    pub fn encoding(&self) -> Encoding {
+        self.encoding
+    }
+
+    /// The wire position of `byte` — the other half of `convert`, for callers
+    /// that already hold a `Db`. Capabilities convert through `lsp_range`.
+    #[cfg(test)]
+    pub fn position_of(&self, file: File, byte: usize) -> lsp_types::Position {
+        self.encoding.position_of(&self.rope(file), byte)
+    }
+
+    /// The client's answer is known before the workspace is read, so this is set
+    /// once, at construction, and never changes for the session.
+    pub fn set_encoding(&mut self, encoding: Encoding) {
+        self.encoding = encoding;
     }
 
     #[allow(dead_code)]

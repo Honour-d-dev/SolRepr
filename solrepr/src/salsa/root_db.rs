@@ -12,6 +12,7 @@ use crate::hir::analysis::Analysis;
 use crate::ir::def_map::{Collector, DefId, DefMap};
 use crate::ir::import_map::{ImportMap, Imports, SourceUnit, source_unit_name};
 use crate::ir::item_tree::{ItemId, ItemTree, Lowerer};
+use crate::utilities::Encoding;
 use crate::workspace::Package;
 
 thread_local! {
@@ -40,6 +41,9 @@ pub trait RootDb: salsa::Database {
     fn imports(&self, file: File) -> &Imports;
     fn imports_closure(&self, file: File) -> &[SourceUnit];
     fn dependents_of(&self, anchor: File) -> &FxHashSet<File>;
+    /// The unit wire positions are counted in. Every capability that reports or
+    /// reads a position converts through this.
+    fn encoding(&self) -> Encoding;
 }
 
 #[salsa::db]
@@ -106,6 +110,10 @@ impl RootDb for Db {
 
     fn dependents_of(&self, anchor: File) -> &FxHashSet<File> {
         dependents_of(self, anchor)
+    }
+
+    fn encoding(&self) -> Encoding {
+        Db::encoding(self)
     }
 }
 

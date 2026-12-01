@@ -2,7 +2,7 @@ use anyhow::Context;
 use camino::Utf8Path;
 #[cfg(test)]
 use camino::Utf8PathBuf;
-use lsp_types::Position;
+use lsp_types::{Position, PositionEncodingKind};
 use ropey::Rope;
 use tree_sitter::Point;
 
@@ -59,37 +59,74 @@ pub(crate) fn resolve_import(base: &Utf8Path, import_str: &str, remappings: &[Re
     resolve_path(base, import_str)
 }
 
-#[inline]
-pub(crate) fn to_rope_idx(file: &Rope, pos: Position) -> usize {
-    file.line_to_char(pos.line as usize) + file.line(pos.line as usize).utf16_cu_to_char(pos.character as usize)
+/// The unit an LSP offset counts, negotiated once at `initialize` and fixed for
+/// the session.
+///
+/// `Position.character` is a count of these units from the start of the line, so
+/// both directions of the byte↔position conversion depend on it. The protocol
+/// default is utf-16 code units, which is what a client advertising nothing gets.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Encoding {
+    #[default]
+    Utf16,
+    Utf8,
+    Utf32,
 }
 
-#[inline]
-#[allow(unused)]
-pub(crate) fn to_rope_byte_idx(file: &Rope, pos: Position) -> usize {
-    let l = file.line(pos.line as usize);
-    let c = l.utf16_cu_to_char(pos.character as usize);
-    file.line_to_byte(pos.line as usize) + l.char_to_byte(c)
-}
-
-#[inline]
-pub(crate) fn byte_to_position(rope: &Rope, byte: usize) -> Position {
-    let byte = byte.min(rope.len_bytes());
-    let line = rope.byte_to_line(byte);
-    let char_index = rope.byte_to_char(byte) - rope.line_to_char(line);
-    let character = rope.line(line).char_to_utf16_cu(char_index);
-    Position {
-        line: line as u32,
-        character: character as u32,
+impl Encoding {
+    /// The first encoding the client advertises that we support, else the
+    /// protocol default. The preference order is the client's, not ours.
+    pub(crate) fn negotiate(preferred: &[PositionEncodingKind]) -> Self {
+        preferred
+            .iter()
+            .find_map(|kind| match kind.as_str() {
+                "utf-8" => Some(Self::Utf8),
+                "utf-16" => Some(Self::Utf16),
+                "utf-32" => Some(Self::Utf32),
+                _ => None,
+            })
+            .unwrap_or_default()
     }
-}
 
-#[inline]
-#[allow(unused)]
-pub(crate) fn position_to_point(r: &Rope, position: Position) -> Point {
-    Point {
-        row: position.line as usize,
-        column: r.line(position.line as usize).utf16_cu_to_char(position.character as usize),
+    /// How the server names this encoding back to the client.
+    pub(crate) fn kind(&self) -> PositionEncodingKind {
+        match self {
+            Self::Utf16 => PositionEncodingKind::UTF16,
+            Self::Utf8 => PositionEncodingKind::UTF8,
+            Self::Utf32 => PositionEncodingKind::UTF32,
+        }
+    }
+
+    /// The wire position of `byte`. Clamps past the end, as a range can name a
+    /// node the client has already cut off.
+    pub(crate) fn position_of(&self, rope: &Rope, byte: usize) -> Position {
+        let byte = byte.min(rope.len_bytes());
+        let line = rope.byte_to_line(byte);
+        let char_index = rope.byte_to_char(byte) - rope.line_to_char(line);
+        let text = rope.line(line);
+        let character = match self {
+            Self::Utf8 => text.char_to_byte(char_index),
+            Self::Utf16 => text.char_to_utf16_cu(char_index),
+            Self::Utf32 => char_index,
+        };
+        Position {
+            line: line as u32,
+            character: character as u32,
+        }
+    }
+
+    /// The char index `position` addresses. Clamps within the line: a client may
+    /// point past text the server has not seen yet.
+    pub(crate) fn char_index(&self, rope: &Rope, position: Position) -> usize {
+        let line = (position.line as usize).min(rope.len_lines().saturating_sub(1));
+        let text = rope.line(line);
+        let character = position.character as usize;
+        let within = match self {
+            Self::Utf8 => text.byte_to_char(character.min(text.len_bytes())),
+            Self::Utf16 => text.utf16_cu_to_char(character.min(text.len_utf16_cu())),
+            Self::Utf32 => character.min(text.len_chars()),
+        };
+        rope.line_to_char(line) + within
     }
 }
 
@@ -214,6 +251,57 @@ pub(crate) use iterate_children;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `α` is two bytes and one utf-16 unit, `😀` is four bytes and two, so the
+    /// three encodings disagree on every offset after them — the disagreement a
+    /// server that assumes utf-16 gets wrong.
+    #[test]
+    fn a_position_counts_the_negotiated_unit() {
+        let rope = Rope::from_str("αx\n😀y");
+        let position = |encoding: Encoding, byte| encoding.position_of(&rope, byte);
+
+        assert_eq!(position(Encoding::Utf8, 2), Position { line: 0, character: 2 });
+        assert_eq!(position(Encoding::Utf16, 2), Position { line: 0, character: 1 });
+        assert_eq!(position(Encoding::Utf32, 2), Position { line: 0, character: 1 });
+
+        assert_eq!(position(Encoding::Utf8, 8), Position { line: 1, character: 4 });
+        assert_eq!(position(Encoding::Utf16, 8), Position { line: 1, character: 2 });
+        assert_eq!(position(Encoding::Utf32, 8), Position { line: 1, character: 1 });
+
+        // The line break is one byte in every encoding.
+        assert_eq!(position(Encoding::Utf8, 4), Position { line: 1, character: 0 });
+        assert_eq!(position(Encoding::Utf32, 4), Position { line: 1, character: 0 });
+    }
+
+    /// The two directions are one rule, so a position the server sent must read
+    /// back as the offset it came from.
+    #[test]
+    fn char_index_inverts_position_of() {
+        let rope = Rope::from_str("αx\n😀y");
+        for encoding in [Encoding::Utf8, Encoding::Utf16, Encoding::Utf32] {
+            for byte in [0, 1, 2, 3, 4, 6, 8, 9] {
+                let position = encoding.position_of(&rope, byte);
+                assert_eq!(
+                    encoding.char_index(&rope, position),
+                    rope.byte_to_char(byte),
+                    "{encoding:?} at {byte}"
+                );
+            }
+        }
+    }
+
+    /// The client's order decides, and a client that advertises nothing gets the
+    /// protocol default rather than our favourite.
+    #[test]
+    fn negotiation_follows_the_client_and_falls_back_to_utf16() {
+        use lsp_types::PositionEncodingKind as Kind;
+
+        assert_eq!(Encoding::negotiate(&[Kind::UTF8, Kind::UTF16]), Encoding::Utf8);
+        assert_eq!(Encoding::negotiate(&[Kind::UTF32, Kind::UTF8]), Encoding::Utf32);
+        assert_eq!(Encoding::negotiate(&[Kind::from("utf-7"), Kind::UTF8]), Encoding::Utf8);
+        assert_eq!(Encoding::negotiate(&[]), Encoding::Utf16);
+        assert_eq!(Encoding::negotiate(&[Kind::from("utf-7")]), Encoding::Utf16);
+    }
 
     /// A manifest can declare one prefix twice — Foundry's `remappings` are relative to the
     /// package root and may not match the installed layout, while the dependency resolver

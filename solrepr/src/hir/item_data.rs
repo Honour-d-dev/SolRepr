@@ -594,7 +594,7 @@ impl ItemBuilder {
     }
 
     fn build_parameter(&mut self, parameters: &mut Arena<Local>, node: Node) -> Option<LocalId> {
-        let mut name: Name = "".into();
+        let mut name: Option<Name> = None;
         let mut ty = None;
         let mut location = None;
         let mut name_range = None;
@@ -602,7 +602,7 @@ impl ItemBuilder {
         for child in node.children(&mut node.walk()) {
             match child.kind_id().into() {
                 NodeKind::IDENTIFIER => {
-                    name = self.root().text_by_range(child.byte_range()).trim().into();
+                    name = Some(self.root().text_by_range(child.byte_range()).trim().into());
                     name_range = Some(NodeRange::from(&child));
                 }
                 NodeKind::TYPE_NAME => ty = self.lower_type(child).map(|ty_ref| (ty_ref, child)),

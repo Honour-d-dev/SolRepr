@@ -63,7 +63,7 @@ fn local_hover_drops_stack_and_notes_pointer_kinds() {
     let local = body
         .locals
         .iter()
-        .find(|(_, local)| local.name().as_str() == "x")
+        .find(|(_, local)| local.name().is_some_and(|name| name.as_str() == "x"))
         .map(|(_, local)| local)
         .expect("fixture declares x");
     let hover_x = hover.format_local(local, &body.syntax_store);

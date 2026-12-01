@@ -13,7 +13,7 @@ use triomphe::Arc;
 use usage::UsageContext;
 
 use crate::hir::diagnostics::{DiagnosticAnchor, DiagnosticSink, SemanticDiagnostic};
-use crate::hir::exprs::{BinaryOp, Expr, ExprId, Name, UnaryOp};
+use crate::hir::exprs::{BinaryOp, Expr, ExprId, NamedArg, UnaryOp};
 use crate::hir::item_data::{SemanticId, VarData};
 use crate::hir::resolution::{Field as ResolvedField, Resolution};
 use crate::hir::resolver::Resolver;
@@ -113,7 +113,7 @@ impl<'db, 'store> Inferer<'db, 'store> {
                 self.check_rvalue(expr_id);
             }
         }
-    
+
         // Types lower last: their locations come from the attached expression.
         for (ty_ref_id, _) in self.input.store.types.iter().rev() {
             self.lower_type(ty_ref_id, false);
@@ -145,7 +145,6 @@ impl<'db, 'store> Inferer<'db, 'store> {
             }
         }
     }
-
 
     #[inline]
     fn is_current(&self, def: DefId) -> bool {
@@ -688,11 +687,14 @@ impl<'db, 'store> Inferer<'db, 'store> {
                 }
             }
             Expr::NamedArgs(named) => {
-                for (_, value) in named.iter() {
-                    self.check_rvalue(*value);
+                for arg in named.iter() {
+                    self.check_rvalue(arg.value);
                 }
                 Ty::void(self.db)
             }
+            // A named-argument label is never a value: it is reachable only
+            // through the call it labels, where the checker binds it.
+            Expr::Key(_) => Ty::invalid(self.db),
             Expr::Path(path) => {
                 let Some(file) = self.db.resolve_to_file(self.def.file(), &path) else {
                     return self.fail(
@@ -719,12 +721,12 @@ impl<'db, 'store> Inferer<'db, 'store> {
         self.check_positional_call(call, callee, args, &arg_types)
     }
 
-    fn infer_named_call_expr(&mut self, call: ExprId, callee: ExprId, args: &[(Name, ExprId)]) -> Ty {
+    fn infer_named_call_expr(&mut self, call: ExprId, callee: ExprId, args: &[NamedArg]) -> Ty {
         self.infer_in(callee, UsageContext::Callee);
         if let Some(invalid) = self.check_duplicate_named(call, args) {
             return invalid;
         }
-        let Some(arg_types) = self.infer_args(args.iter().map(|(_, value)| *value)) else {
+        let Some(arg_types) = self.infer_args(args.iter().map(|arg| arg.value)) else {
             return Ty::invalid(self.db);
         };
         self.check_named_call(call, callee, args, &arg_types)

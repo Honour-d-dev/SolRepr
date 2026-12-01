@@ -8,7 +8,6 @@ use crate::ast::NodeRange;
 use crate::ast::kinds::NodeKind;
 use crate::paths::NormalizedPath;
 use crate::salsa::{Db, File, RootDb};
-use crate::utilities::byte_to_position;
 
 /// `textDocument/foldingRange`.
 ///
@@ -80,8 +79,10 @@ fn is_callable_body(block: Node<'_>) -> bool {
 
 fn push(node: Node<'_>, rope: &Rope, kind: Option<FoldingRangeKind>, ranges: &mut Vec<FoldingRange>) {
     let range = NodeRange::from(&node);
-    let start_line = byte_to_position(rope, range.start as usize).line;
-    let end_line = byte_to_position(rope, range.end as usize).line;
+    // A line number is the same in every encoding, so folding never converts a
+    // character offset.
+    let start_line = rope.byte_to_line((range.start as usize).min(rope.len_bytes())) as u32;
+    let end_line = rope.byte_to_line((range.end as usize).min(rope.len_bytes())) as u32;
 
     // A construct that fits on one line has nothing to hide.
     if end_line <= start_line {

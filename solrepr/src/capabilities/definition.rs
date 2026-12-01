@@ -95,18 +95,3 @@ fn location_for_range(db: &Db, file: File, range: NodeRange) -> Option<LspLocati
         range: lsp_range(db, file, range),
     })
 }
-
-#[cfg(test)]
-mod tests {
-    use crate::utilities::byte_to_position;
-    use lsp_types::Position;
-    use ropey::Rope;
-
-    #[test]
-    fn converts_byte_offsets_to_utf16_positions() {
-        let rope = Rope::from_str("αx\nvalue");
-        assert_eq!(byte_to_position(&rope, 2), Position { line: 0, character: 1 });
-        assert_eq!(byte_to_position(&rope, 3), Position { line: 0, character: 2 });
-        assert_eq!(byte_to_position(&rope, 4), Position { line: 1, character: 0 });
-    }
-}

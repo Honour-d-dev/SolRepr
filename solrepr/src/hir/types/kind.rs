@@ -4,7 +4,7 @@ use num_bigint::BigInt;
 use crate::ast::{ContractId, ErrorId, EventId, ModifierId};
 use crate::hir::body_map::Local;
 use crate::hir::builtins::{BuiltinTy, MemberNamespace};
-use crate::hir::types::func::{Callee, CallKind, Fn};
+use crate::hir::types::func::{CallKind, Callee, Fn};
 use crate::hir::types::literal::LiteralKind;
 use crate::hir::types::primitive::Primitive;
 use crate::hir::types::syntax::{Location, RefKind, TyName};
@@ -59,11 +59,7 @@ pub enum TyKind {
 impl TyKind {
     pub fn namespace(&self) -> MemberNamespace {
         match self {
-            TyKind::Builtin(_)
-            | TyKind::Super(_)
-            | TyKind::Type(_)
-            | TyKind::Module(_)
-            | TyKind::Meta(_) => MemberNamespace::Types,
+            TyKind::Builtin(_) | TyKind::Super(_) | TyKind::Type(_) | TyKind::Module(_) | TyKind::Meta(_) => MemberNamespace::Types,
             _ => MemberNamespace::Values,
         }
     }
@@ -86,8 +82,7 @@ impl TyKind {
     pub fn is_dynamically_sized(&self) -> bool {
         matches!(
             self,
-            TyKind::Array { size: None, .. }
-                | TyKind::Primitive(Primitive::Bytes | Primitive::String)
+            TyKind::Array { size: None, .. } | TyKind::Primitive(Primitive::Bytes | Primitive::String)
         )
     }
 
@@ -109,20 +104,15 @@ impl TyKind {
             self,
             TyKind::Primitive(_)
                 | TyKind::FnPtr(_)
-                | TyKind::TypeDef(
-                    TypeDefId::Enum(_)
-                        | TypeDefId::Contract(_)
-                        | TypeDefId::Interface(_)
-                        | TypeDefId::Udvt(_),
-                )
+                | TyKind::TypeDef(TypeDefId::Enum(_) | TypeDefId::Contract(_) | TypeDefId::Interface(_) | TypeDefId::Udvt(_),)
         )
     }
 
     pub fn default_loc(&self) -> Option<Location> {
         match self {
-            TyKind::Primitive(Primitive::Bytes | Primitive::String)
-            | TyKind::TypeDef(TypeDefId::Struct(_))
-            | TyKind::Array { .. } => Some(Location::Memory),
+            TyKind::Primitive(Primitive::Bytes | Primitive::String) | TyKind::TypeDef(TypeDefId::Struct(_)) | TyKind::Array { .. } => {
+                Some(Location::Memory)
+            }
             TyKind::Mapping { .. } => Some(Location::Storage(RefKind::Reference)),
             _ => None,
         }
@@ -159,32 +149,23 @@ impl TyKind {
                 .filter(|_| loc.accepts(literal.default_loc())),
             (TyKind::Literal(literal), target) => literal.implicitly_converts_to(target),
             (TyKind::Primitive(a), TyKind::Primitive(b)) => a.implicitly_converts_to(b),
-            (TyKind::Ref(src, _), TyKind::Ref(target, Location::Storage(RefKind::Reference))) => {
-                Self::storage_conversion(src, target, db)
-            }
-            (TyKind::Ref(a, from), TyKind::Ref(b, to)) if to.accepts(*from) => {
-                a.implicitly_converts_to(*b, db)
-            }
+            (TyKind::Ref(src, _), TyKind::Ref(target, Location::Storage(RefKind::Reference))) => Self::storage_conversion(src, target, db),
+            (TyKind::Ref(a, from), TyKind::Ref(b, to)) if to.accepts(*from) => a.implicitly_converts_to(*b, db),
             // the slice converts exactly when its base was a dynamic calldata array —
             // and then *through* the base, so `bytes calldata slice` reaches
             // `bytes memory` too. A slice of anything else converts nowhere.
             (TyKind::Slice(base), target) => (base.loc(db) == Some(Location::Calldata)
                 && base.peel_loc(db).kind(db).is_dynamically_sized())
-            .then(|| base.kind(db).implicitly_converts_to(target, db)).flatten(),
+            .then(|| base.kind(db).implicitly_converts_to(target, db))
+            .flatten(),
             // A value with no location fills a located slot of the same kind — a builtin's `bytes`
             // return reaches `bytes memory`. The inner conversion decides the kind.
-            (from, TyKind::Ref(inner, loc))
-                if !matches!(from, TyKind::Ref(..)) && loc.accepts(Location::Stack) =>
-            {
+            (from, TyKind::Ref(inner, loc)) if !matches!(from, TyKind::Ref(..)) && loc.accepts(Location::Stack) => {
                 from.implicitly_converts_to(&inner.kind(db), db)
             }
             (_, TyKind::Ref(..)) => None,
 
-            (TyKind::Array { elem: a, size: sa }, TyKind::Array { elem: b, size: sb })
-                if sa == sb =>
-            {
-                a.implicitly_converts_to(*b, db)
-            }
+            (TyKind::Array { elem: a, size: sa }, TyKind::Array { elem: b, size: sb }) if sa == sb => a.implicitly_converts_to(*b, db),
             (TyKind::Mapping { key: ka, value: va }, TyKind::Mapping { key: kb, value: vb }) => {
                 let key = ka.implicitly_converts_to(*kb, db)?;
                 let value = va.implicitly_converts_to(*vb, db)?;
@@ -192,10 +173,8 @@ impl TyKind {
             }
             (TyKind::Tuple(from), TyKind::Tuple(to)) => Self::tuple_conversion(from, to, db),
             (TyKind::FnPtr(a), TyKind::FnPtr(b)) => Self::fn_ptr_to_fn_ptr_conversion(a, b),
-            (TyKind::Function { callee, kind }, TyKind::FnPtr(sig)) => {
-                Self::fn_to_fn_ptr_conversion(*callee, *kind, sig, db)
-            }
-            (TyKind::Function { callee: a, kind: ka}, TyKind::Function { callee: b, kind: kb}) => {
+            (TyKind::Function { callee, kind }, TyKind::FnPtr(sig)) => Self::fn_to_fn_ptr_conversion(*callee, *kind, sig, db),
+            (TyKind::Function { callee: a, kind: ka }, TyKind::Function { callee: b, kind: kb }) => {
                 let a = Self::fn_pointer(*a, *ka, db)?;
                 let b = Self::fn_pointer(*b, *kb, db)?;
                 Self::fn_ptr_to_fn_ptr_conversion(&a, &b)
@@ -229,34 +208,17 @@ impl TyKind {
             (TyKind::Ref(inner, _), target) => inner.kind(db).explicit_widening(target, db),
             (from, TyKind::Ref(inner, _)) => from.explicit_widening(&inner.kind(db), db),
 
-            (TyKind::Slice(base), target) => base
-                .kind(db)
-                .explicitly_converts_to(target, db),
+            (TyKind::Slice(base), target) => base.kind(db).explicitly_converts_to(target, db),
             (TyKind::Literal(literal), target) => literal.explicit_widening(target, db),
             (TyKind::Primitive(from), TyKind::Primitive(to)) => from.explicit_widening(to),
-            (
-                TyKind::Primitive(Primitive::Uint(_) | Primitive::Int(_)),
-                TyKind::TypeDef(TypeDefId::Enum(_)),
-            ) => Some(1),
+            (TyKind::Primitive(Primitive::Uint(_) | Primitive::Int(_)), TyKind::TypeDef(TypeDefId::Enum(_))) => Some(1),
             (TyKind::TypeDef(TypeDefId::Enum(_)), TyKind::Primitive(Primitive::Uint(_))) => Some(1),
             // A non-payable `address` cannot become a contract with a payable
             // fallback; an `address payable` can become any contract.
-            (TyKind::Primitive(Primitive::Address), target)
-                if target.is_contract_like() && !target.is_payable(db) =>
-            {
-                Some(1)
-            }
-            (TyKind::Primitive(Primitive::AddressPayable), target)
-                if target.is_contract_like() =>
-            {
-                Some(1)
-            }
+            (TyKind::Primitive(Primitive::Address), target) if target.is_contract_like() && !target.is_payable(db) => Some(1),
+            (TyKind::Primitive(Primitive::AddressPayable), target) if target.is_contract_like() => Some(1),
             (from, TyKind::Primitive(Primitive::Address)) if from.is_contract_like() => Some(1),
-            (from, TyKind::Primitive(Primitive::AddressPayable))
-                if from.is_payable(db) =>
-            {
-                Some(1)
-            },
+            (from, TyKind::Primitive(Primitive::AddressPayable)) if from.is_payable(db) => Some(1),
             (TyKind::Type(inner), TyKind::Primitive(Primitive::Address))
                 if matches!(inner.kind(db), TyKind::TypeDef(TypeDefId::Library(_))) =>
             {
@@ -269,14 +231,21 @@ impl TyKind {
     // The element half of a copy into storage, applied recursively: a fixed-size source that fits
     // is accepted even when lengths differ, and the rule nests.
     fn storage_conversion(src: &Type, target: &Type, db: &dyn HirDb) -> Option<u8> {
-        let fits = |t_len, s_len|  match (t_len, s_len) {
+        let fits = |t_len, s_len| match (t_len, s_len) {
             (None, _) => true,
             (Some(target), Some(src)) => src <= target,
             _ => false,
         };
         match (src.kind(db), target.kind(db)) {
-            (TyKind::Array { elem: src_elem, size: src_size, }, TyKind::Array { elem, size }) => 
-            fits(size, src_size).then(|| Self::storage_conversion(&src_elem, &elem, db)).flatten(),
+            (
+                TyKind::Array {
+                    elem: src_elem,
+                    size: src_size,
+                },
+                TyKind::Array { elem, size },
+            ) => fits(size, src_size)
+                .then(|| Self::storage_conversion(&src_elem, &elem, db))
+                .flatten(),
             // Not an array: the ordinary conversion already reads the location
             // it needs from the types it is given.
             _ => src.implicitly_converts_to(*target, db),
@@ -297,18 +266,13 @@ impl TyKind {
             .try_fold(0u8, |cost, (from, to)| match (from, to) {
                 (_, None) => Some(cost),
                 (None, Some(_)) => None,
-                (Some(from), Some(to)) => from
-                    .implicitly_converts_to(*to, db)
-                    .map(|step| cost.saturating_add(step)),
+                (Some(from), Some(to)) => from.implicitly_converts_to(*to, db).map(|step| cost.saturating_add(step)),
             })
     }
 
     fn def_conversion(a: DefId, b: DefId, db: &dyn HirDb) -> Option<u8> {
         (a == b).then_some(0).or_else(|| match a {
-            DefId::Contract(_) | DefId::Interface(_) => db
-                .bases(a)
-                .iter()
-                .find_map(|&base| (base == b).then_some(0)),
+            DefId::Contract(_) | DefId::Interface(_) => db.bases(a).iter().find_map(|&base| (base == b).then_some(0)),
             _ => None,
         })
     }
@@ -339,12 +303,7 @@ impl TyKind {
         fnty.apply_kind(kind, db)
     }
 
-    fn fn_to_fn_ptr_conversion(
-        callee: Callee,
-        kind: CallKind,
-        sig: &Fn<Type>,
-        db: &dyn HirDb,
-    ) -> Option<u8> {
+    fn fn_to_fn_ptr_conversion(callee: Callee, kind: CallKind, sig: &Fn<Type>, db: &dyn HirDb) -> Option<u8> {
         let pointer = Self::fn_pointer(callee, kind, db)?;
         Self::fn_ptr_to_fn_ptr_conversion(&pointer, sig)
     }
@@ -388,10 +347,7 @@ impl TyKind {
             TyKind::Super(id) => format!("super {}", db.contract_data(*id).name),
             TyKind::Builtin(id) => id.name().to_string(),
             TyKind::Ref(inner, loc) => format!("{} {}", inner.display(db), loc),
-            TyKind::Array {
-                elem,
-                size: Some(n),
-            } => format!("{}[{n}]", elem.display(db)),
+            TyKind::Array { elem, size: Some(n) } => format!("{}[{n}]", elem.display(db)),
             TyKind::Array { elem, size: None } => format!("{}[]", elem.display(db)),
             TyKind::Mapping { key, value } => {
                 format!("mapping({} => {})", key.display(db), value.display(db))
@@ -416,24 +372,16 @@ impl TyKind {
         }
     }
 
-
-    
     fn is_contract_like(&self) -> bool {
         matches!(self, TyKind::TypeDef(id) if id.is_contract_like())
     }
 
     fn is_payable(&self, db: &dyn HirDb) -> bool {
         match self {
-            TyKind::TypeDef(TypeDefId::Contract(id)) => db
-                .member_map(DefId::Contract(*id))
-                .data
-                .is_payable(db),
+            TyKind::TypeDef(TypeDefId::Contract(id)) => db.member_map(DefId::Contract(*id)).data.is_payable(db),
             // An interface can declare `receive() external payable`, and solc
             // then allows `payable(i)` — `ICompoundTimelock` is one.
-            TyKind::TypeDef(TypeDefId::Interface(id)) => db
-                .member_map(DefId::Interface(*id))
-                .data
-                .is_payable(db),
+            TyKind::TypeDef(TypeDefId::Interface(id)) => db.member_map(DefId::Interface(*id)).data.is_payable(db),
             _ => false,
         }
     }
@@ -452,14 +400,7 @@ pub struct Tuple {
 fn display_decl_parameters(parameters: &Arena<Local>, types: &Arena<TyName>) -> String {
     parameters
         .iter()
-        .map(|(_, parameter)| {
-            let ty = types[*parameter.ty_ref()].to_string(types);
-            if parameter.name().is_empty() {
-                ty
-            } else {
-                format!("{ty} {}", parameter.name())
-            }
-        })
+        .map(|(_, parameter)| parameter.signature(types))
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -468,4 +409,3 @@ pub fn def_to_type(db: &dyn HirDb, def: DefId) -> Option<Type> {
     let id: TypeDefId = def.try_into().ok()?;
     Some(Type::new(db, TyKind::TypeDef(id)).expect("every type-position def kind is nameable"))
 }
-

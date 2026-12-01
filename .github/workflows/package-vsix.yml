@@ -152,6 +152,9 @@ jobs:
               done
             cp "$binary" "$stage/bin/$target/$binary_name"
 
+            cp .vscodeignore "$stage/.vscodeignore"
+            printf '\n!bin/**\n' >> "$stage/.vscodeignore"
+
             (cd "$stage" && "$GITHUB_WORKSPACE/extensions/vscode/node_modules/.bin/vsce" package --target "$target" ${pre:+"$pre"} --no-dependencies --out "$out/solrepr-${version}-${target}.vsix")
             rm -rf "$work" "$(dirname "$stage")"
           done <<'TARGETS'
@@ -178,6 +181,9 @@ jobs:
               mkdir -p "$stage/$(dirname "$path")"
               cp "$path" "$stage/$path"
             done
+          # vsce ls never lists .vscodeignore, so the staged copy needs one or
+          # vsce warns that neither it nor a package.json "files" entry exists.
+          cp .vscodeignore "$stage/.vscodeignore"
           (cd "$stage" && "$GITHUB_WORKSPACE/extensions/vscode/node_modules/.bin/vsce" package ${pre:+"$pre"} --no-dependencies --out "$out/solrepr-${version}-universal.vsix")
           rm -rf "$(dirname "$stage")"
 

@@ -225,6 +225,9 @@ fn print_expr_tree(id: ExprId, store: &SyntaxStore, ranges: &HashMap<ExprId, Nod
         Expr::Ident(name) => {
             writeln!(out, "{pad}Ident: \"{name}\"{loc}").ok();
         }
+        Expr::Key(name) => {
+            writeln!(out, "{pad}Key: \"{name}\"{loc}").ok();
+        }
         Expr::Path(p) => {
             writeln!(out, "{pad}Path: \"{p}\"{loc}").ok();
         }
@@ -294,9 +297,9 @@ fn print_expr_tree(id: ExprId, store: &SyntaxStore, ranges: &HashMap<ExprId, Nod
         Expr::CallOptions { callee, options } => {
             writeln!(out, "{pad}CallOptions{loc}").ok();
             print_expr_tree(*callee, store, ranges, indent + 1, out);
-            for (name, value) in options.iter() {
-                writeln!(out, "{pad}  option: \"{name}\"").ok();
-                print_expr_tree(*value, store, ranges, indent + 2, out);
+            for arg in options.iter() {
+                writeln!(out, "{pad}  option: \"{}\"", store.key_name(arg.key)).ok();
+                print_expr_tree(arg.value, store, ranges, indent + 2, out);
             }
         }
         Expr::ArrayAccess { base, index } => {
@@ -344,9 +347,9 @@ fn print_expr_tree(id: ExprId, store: &SyntaxStore, ranges: &HashMap<ExprId, Nod
         }
         Expr::NamedArgs(named) => {
             writeln!(out, "{pad}NamedArgs{loc}").ok();
-            for (name, value) in named.iter() {
-                writeln!(out, "{pad}  name: \"{name}\"").ok();
-                print_expr_tree(*value, store, ranges, indent + 2, out);
+            for arg in named.iter() {
+                writeln!(out, "{pad}  name: \"{}\"", store.key_name(arg.key)).ok();
+                print_expr_tree(arg.value, store, ranges, indent + 2, out);
             }
         }
     }

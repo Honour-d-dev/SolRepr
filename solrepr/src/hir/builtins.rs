@@ -34,15 +34,24 @@ macro_rules! fn_spec {
 
 macro_rules! field_spec {
     ($name:expr, $prim:expr, $loc:expr, $doc:expr) => {
-        &FieldSpec { name: $name, prim: Some($prim), loc: $loc, doc: $doc }
+        &FieldSpec {
+            name: $name,
+            prim: Some($prim),
+            loc: $loc,
+            doc: $doc,
+        }
     };
 }
 macro_rules! meta_spec {
     ($name:expr, $prim:expr, $loc:expr) => {
-        &FieldSpec { name: $name, prim: $prim, loc: $loc, doc: "" }
+        &FieldSpec {
+            name: $name,
+            prim: $prim,
+            loc: $loc,
+            doc: "",
+        }
     };
 }
-
 
 /// How a builtin interprets its argument list.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -53,14 +62,13 @@ pub enum ParamSchema {
     TypedTail,
     /// Anything goes for the tail — the `abi.encode*` functions.
     AnyTail,
-    /// Special handling - The call is type-checked by a dedicated checker 
+    /// Special handling - The call is type-checked by a dedicated checker
     /// - `require` can take an error/string/none as a second arg and
     /// - `abi.decode`/`encodeCall` take type names as args etc
     Intrinsic,
 }
 
 // ── Builtin identities ────────────────────────────────────────────────────
-
 
 /// A builtin member - a `Copy` handle into the spec tables, never the spec itself.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -88,7 +96,6 @@ impl Builtin {
         }
     }
 }
-
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BuiltinTy {
@@ -179,8 +186,11 @@ pub enum BuiltinField {
     CreationCode(Type),
     RuntimeCode(Type),
     InterfaceId(Type),
+    // Call options — `f{value: 1, gas: g}()`.
+    CallValue,
+    CallGas,
+    CallSalt,
 }
-
 
 impl BuiltinField {
     /// The field's spec — every arm promotes to `.rodata`, so this returns
@@ -196,7 +206,12 @@ impl BuiltinField {
             Self::BlockTimestamp => field_spec!("timestamp", Uint(256), Stack, "Current block timestamp (seconds since unix epoch)"),
             Self::BlockCoinbase => field_spec!("coinbase", AddressPayable, Stack, "Current block miner's address"),
             Self::BlockGaslimit => field_spec!("gaslimit", Uint(256), Stack, "Current block gas limit"),
-            Self::BlockDifficulty => field_spec!("difficulty", Uint(256), Stack, "Current block difficulty (superseded by prevrandao after the Merge)"),
+            Self::BlockDifficulty => field_spec!(
+                "difficulty",
+                Uint(256),
+                Stack,
+                "Current block difficulty (superseded by prevrandao after the Merge)"
+            ),
             Self::BlockPrevrandao => field_spec!("prevrandao", Uint(256), Stack, "Randomness beacon output of the previous block"),
             Self::BlockChainid => field_spec!("chainid", Uint(256), Stack, "ID of the current chain"),
             Self::BlockBasefee => field_spec!("basefee", Uint(256), Stack, "Current block's base fee"),
@@ -211,10 +226,9 @@ impl BuiltinField {
             Self::ArrayLength => field_spec!("length", Uint(256), Stack, "Number of elements in the array"),
             Self::FnAddress => field_spec!("address", Address, Stack, "The contract this function belongs to"),
             Self::FnPtrSelector => field_spec!("selector", FixedBytes(4), Stack, "ABI selector of the function"),
-            Self::FnSelector(_)
-            | Self::GetterSelector(_)
-            | Self::BuiltinFnSelector(_)
-            | Self::ErrorSelector(_) => meta_spec!("selector", Some(FixedBytes(4)), Stack),
+            Self::FnSelector(_) | Self::GetterSelector(_) | Self::BuiltinFnSelector(_) | Self::ErrorSelector(_) => {
+                meta_spec!("selector", Some(FixedBytes(4)), Stack)
+            }
             Self::EventSelector(_) => meta_spec!("selector", Some(FixedBytes(32)), Stack),
             Self::MetaMin(_) => meta_spec!("min", None, Stack),
             Self::MetaMax(_) => meta_spec!("max", None, Stack),
@@ -222,6 +236,19 @@ impl BuiltinField {
             Self::CreationCode(_) => meta_spec!("creationCode", Some(Bytes), Memory),
             Self::RuntimeCode(_) => meta_spec!("runtimeCode", Some(Bytes), Memory),
             Self::InterfaceId(_) => meta_spec!("interfaceId", Some(FixedBytes(4)), Stack),
+            Self::CallValue => field_spec!("value", Uint(256), Stack, "Number of wei sent with the call"),
+            Self::CallGas => field_spec!("gas", Uint(256), Stack, "Gas limit for the call"),
+            Self::CallSalt => field_spec!("salt", FixedBytes(32), Stack, "CREATE2 salt"),
+        }
+    }
+
+    /// The option a call-options key names — `value`, `gas` or `salt`.
+    pub fn from_option(name: &str) -> Option<Self> {
+        match name {
+            "value" => Some(Self::CallValue),
+            "gas" => Some(Self::CallGas),
+            "salt" => Some(Self::CallSalt),
+            _ => None,
         }
     }
 
@@ -245,56 +272,30 @@ impl BuiltinField {
     /// `msg.sender`/`msg.value` and account reads are environment accesses — solc rejects them
     /// in `pure` fns, while `msg.data`/`msg.sig` are accepted.
     pub const fn reads_env(self) -> bool {
-        matches!(
-            self,
-            Self::Balance | Self::Code | Self::Codehash | Self::MsgSender | Self::MsgValue
-        )
+        matches!(self, Self::Balance | Self::Code | Self::Codehash | Self::MsgSender | Self::MsgValue)
     }
 
     /// Hover docs — static for table fields, spelled from the payload for
     /// the members a receiver specializes.
     pub fn doc(self, db: &dyn HirDb) -> Cow<'static, str> {
         match self {
-            Self::FnSelector(id) => {
-                format!("ABI selector of `{}`", db.function_data(id).name).into()
-            }
-            Self::GetterSelector(id) => {
-                format!("ABI selector of `{}`", db.var_data(id).name).into()
-            }
+            Self::FnSelector(id) => format!("ABI selector of `{}`", db.function_data(id).name).into(),
+            Self::GetterSelector(id) => format!("ABI selector of `{}`", db.var_data(id).name).into(),
             Self::BuiltinFnSelector(id) => format!("ABI selector of `{}`", id.name()).into(),
-            Self::ErrorSelector(id) => {
-                format!("ABI selector of `{}`", db.error_data(id).name).into()
-            }
-            Self::EventSelector(id) => {
-                format!("Topic-0 hash of `{}`", db.event_data(id).name).into()
-            }
+            Self::ErrorSelector(id) => format!("ABI selector of `{}`", db.error_data(id).name).into(),
+            Self::EventSelector(id) => format!("Topic-0 hash of `{}`", db.event_data(id).name).into(),
             Self::MetaMin(ty) => match ty.kind(db) {
-                TyKind::TypeDef(TypeDefId::Enum(_)) => {
-                    format!("The smallest variant of `{}`", ty.display(db)).into()
-                }
+                TyKind::TypeDef(TypeDefId::Enum(_)) => format!("The smallest variant of `{}`", ty.display(db)).into(),
                 _ => format!("The minimum value representable by `{}`", ty.display(db)).into(),
             },
             Self::MetaMax(ty) => match ty.kind(db) {
-                TyKind::TypeDef(TypeDefId::Enum(_)) => {
-                    format!("The largest variant of `{}`", ty.display(db)).into()
-                }
+                TyKind::TypeDef(TypeDefId::Enum(_)) => format!("The largest variant of `{}`", ty.display(db)).into(),
                 _ => format!("The maximum value representable by `{}`", ty.display(db)).into(),
             },
-            Self::MetaName(ty) => {
-                format!("Name of the {} `{}`", Self::meta_noun(db, ty), ty.display(db)).into()
-            }
-            Self::CreationCode(ty) => {
-                format!("Creation bytecode of the {} `{}`", Self::meta_noun(db, ty), ty.display(db))
-                    .into()
-            }
-            Self::RuntimeCode(ty) => {
-                format!("Runtime bytecode of the {} `{}`", Self::meta_noun(db, ty), ty.display(db))
-                    .into()
-            }
-            Self::InterfaceId(ty) => {
-                format!("EIP-165 interface identifier of the interface `{}`", ty.display(db))
-                    .into()
-            }
+            Self::MetaName(ty) => format!("Name of the {} `{}`", Self::meta_noun(db, ty), ty.display(db)).into(),
+            Self::CreationCode(ty) => format!("Creation bytecode of the {} `{}`", Self::meta_noun(db, ty), ty.display(db)).into(),
+            Self::RuntimeCode(ty) => format!("Runtime bytecode of the {} `{}`", Self::meta_noun(db, ty), ty.display(db)).into(),
+            Self::InterfaceId(ty) => format!("EIP-165 interface identifier of the interface `{}`", ty.display(db)).into(),
             _ => self.spec().doc.into(),
         }
     }
@@ -310,9 +311,13 @@ impl BuiltinField {
     }
 }
 
+/// The option set of an external message call — `{value, gas}`.
+pub const EXTERNAL_CALL_OPTIONS: &[BuiltinField] = &[BuiltinField::CallValue, BuiltinField::CallGas];
 
+/// The option set of a creation — `{value, salt}`.
+pub const CREATION_CALL_OPTIONS: &[BuiltinField] = &[BuiltinField::CallValue, BuiltinField::CallSalt];
 
-/// A builtin function 
+/// A builtin function
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BuiltinFn {
     // Free functions.
@@ -361,7 +366,6 @@ pub enum BuiltinFn {
     Unwrap(UdvtId),
 }
 
-
 impl BuiltinFn {
     const fn spec(self) -> &'static FnSpec {
         use CallKind::*;
@@ -369,42 +373,244 @@ impl BuiltinFn {
         use ParamSchema::*;
         match self {
             Self::Assert => fn_spec!("assert", &[Boolean], &[], Fixed, Static, Pure, "Throws if the condition is false"),
-            Self::Require => fn_spec!("require", &[Boolean], &[], Intrinsic, Static, Pure, "Reverts if the condition is false with a string message or a custom error"),
-            Self::Revert => fn_spec!("revert", &[String], &[], Intrinsic, Static, Pure, "Reverts, optionally with a reason string"),
-            Self::Keccak256 => fn_spec!("keccak256", &[Bytes], &[FixedBytes(32)], Fixed, Static, Pure, "Computes the Keccak-256 hash"),
-            Self::Sha256 => fn_spec!("sha256", &[Bytes], &[FixedBytes(32)], Fixed, Static, Pure, "Computes the SHA-256 hash"),
-            Self::Ripemd160 => fn_spec!("ripemd160", &[Bytes], &[FixedBytes(20)], Fixed, Static, Pure, "Computes the RIPEMD-160 hash"),
+            Self::Require => fn_spec!(
+                "require",
+                &[Boolean],
+                &[],
+                Intrinsic,
+                Static,
+                Pure,
+                "Reverts if the condition is false with a string message or a custom error"
+            ),
+            Self::Revert => fn_spec!(
+                "revert",
+                &[String],
+                &[],
+                Intrinsic,
+                Static,
+                Pure,
+                "Reverts, optionally with a reason string"
+            ),
+            Self::Keccak256 => fn_spec!(
+                "keccak256",
+                &[Bytes],
+                &[FixedBytes(32)],
+                Fixed,
+                Static,
+                Pure,
+                "Computes the Keccak-256 hash"
+            ),
+            Self::Sha256 => fn_spec!(
+                "sha256",
+                &[Bytes],
+                &[FixedBytes(32)],
+                Fixed,
+                Static,
+                Pure,
+                "Computes the SHA-256 hash"
+            ),
+            Self::Ripemd160 => fn_spec!(
+                "ripemd160",
+                &[Bytes],
+                &[FixedBytes(20)],
+                Fixed,
+                Static,
+                Pure,
+                "Computes the RIPEMD-160 hash"
+            ),
             Self::Ecrecover => fn_spec!(
                 "ecrecover",
                 &[FixedBytes(32), Uint(8), FixedBytes(32), FixedBytes(32)],
                 &[Address],
-                Fixed, Static, Pure,
+                Fixed,
+                Static,
+                Pure,
                 "Recovers the address that signed a message",
             ),
-            Self::Addmod => fn_spec!("addmod", &[Uint(256); 3], &[Uint(256)], Fixed, Static, Pure, "Computes addition modulo a modulus"),
-            Self::Mulmod => fn_spec!("mulmod", &[Uint(256); 3], &[Uint(256)], Fixed, Static, Pure, "Computes multiplication modulo a modulus"),
+            Self::Addmod => fn_spec!(
+                "addmod",
+                &[Uint(256); 3],
+                &[Uint(256)],
+                Fixed,
+                Static,
+                Pure,
+                "Computes addition modulo a modulus"
+            ),
+            Self::Mulmod => fn_spec!(
+                "mulmod",
+                &[Uint(256); 3],
+                &[Uint(256)],
+                Fixed,
+                Static,
+                Pure,
+                "Computes multiplication modulo a modulus"
+            ),
             Self::Gasleft => fn_spec!("gasleft", &[], &[Uint(256)], Fixed, Static, View, "Returns the remaining gas"),
-            Self::Blockhash => fn_spec!("blockhash", &[Uint(256)], &[FixedBytes(32)], Fixed, Static, View, "Returns the hash of a recent block"),
-            Self::Blobhash => fn_spec!("blobhash", &[Uint(256)], &[FixedBytes(32)], Fixed, Static, View, "Returns the versioned hash of the index-th blob"),
-            Self::Selfdestruct => fn_spec!("selfdestruct", &[AddressPayable], &[], Fixed, Static, NonPayable, "Destroys the current contract"),
+            Self::Blockhash => fn_spec!(
+                "blockhash",
+                &[Uint(256)],
+                &[FixedBytes(32)],
+                Fixed,
+                Static,
+                View,
+                "Returns the hash of a recent block"
+            ),
+            Self::Blobhash => fn_spec!(
+                "blobhash",
+                &[Uint(256)],
+                &[FixedBytes(32)],
+                Fixed,
+                Static,
+                View,
+                "Returns the versioned hash of the index-th blob"
+            ),
+            Self::Selfdestruct => fn_spec!(
+                "selfdestruct",
+                &[AddressPayable],
+                &[],
+                Fixed,
+                Static,
+                NonPayable,
+                "Destroys the current contract"
+            ),
             // `now` aliases `block.timestamp`, an environment read.
-            Self::Now => fn_spec!("now", &[], &[Uint(256)], Fixed, Static, View, "Deprecated alias for block.timestamp"),
+            Self::Now => fn_spec!(
+                "now",
+                &[],
+                &[Uint(256)],
+                Fixed,
+                Static,
+                View,
+                "Deprecated alias for block.timestamp"
+            ),
             Self::Encode => fn_spec!("encode", &[], &[Bytes], AnyTail, Static, Pure, "ABI-encodes the given arguments"),
-            Self::EncodePacked => fn_spec!("encodePacked", &[], &[Bytes], AnyTail, Static, Pure, "ABI-encodes the given arguments with non-standard packed mode"),
-            Self::EncodeWithSelector => fn_spec!("encodeWithSelector", &[FixedBytes(4)], &[Bytes], AnyTail, Static, Pure, "ABI-encodes with a 4-byte selector"),
-            Self::EncodeWithSignature => fn_spec!("encodeWithSignature", &[String], &[Bytes], AnyTail, Static, Pure, "ABI-encodes with a function signature"),
+            Self::EncodePacked => fn_spec!(
+                "encodePacked",
+                &[],
+                &[Bytes],
+                AnyTail,
+                Static,
+                Pure,
+                "ABI-encodes the given arguments with non-standard packed mode"
+            ),
+            Self::EncodeWithSelector => fn_spec!(
+                "encodeWithSelector",
+                &[FixedBytes(4)],
+                &[Bytes],
+                AnyTail,
+                Static,
+                Pure,
+                "ABI-encodes with a 4-byte selector"
+            ),
+            Self::EncodeWithSignature => fn_spec!(
+                "encodeWithSignature",
+                &[String],
+                &[Bytes],
+                AnyTail,
+                Static,
+                Pure,
+                "ABI-encodes with a function signature"
+            ),
             Self::EncodeCall => fn_spec!("encodeCall", &[], &[Bytes], Intrinsic, Static, Pure, "ABI-encodes a function call"),
-            Self::Decode => fn_spec!("decode", &[Bytes], &[], Intrinsic, Static, Pure, "ABI-decodes the given data into the type tuple given as the second argument"),
-            Self::BytesConcat => fn_spec!("concat", &[Bytes], &[Bytes], TypedTail, Static, Pure, "Concatenates multiple bytes arrays"),
-            Self::StringConcat => fn_spec!("concat", &[String], &[String], TypedTail, Static, Pure, "Concatenates multiple strings"),
-            Self::Call => fn_spec!("call", &[Bytes], &[Boolean, Bytes], Fixed, External, Payable, "Low-level CALL with given calldata"),
-            Self::Delegatecall => fn_spec!("delegatecall", &[Bytes], &[Boolean, Bytes], Fixed, External, NonPayable, "Low-level DELEGATECALL with given calldata"),
-            Self::Staticcall => fn_spec!("staticcall", &[Bytes], &[Boolean, Bytes], Fixed, External, View, "Low-level STATICCALL with given calldata"),
-            Self::Send => fn_spec!("send", &[Uint(256)], &[Boolean], Fixed, External, NonPayable, "Sends Ether to the address, returns false on failure"),
-            Self::Transfer => fn_spec!("transfer", &[Uint(256)], &[], Fixed, External, NonPayable, "Sends Ether to the address, reverts on failure"),
-            Self::BytesPushVal => fn_spec!("push", &[FixedBytes(1)], &[], Fixed, Static, NonPayable, "Pushes a `bytes1` to the end of the byte array"),
-            Self::BytesPushEmpty => fn_spec!("push", &[], &[FixedBytes(1)], Fixed, Static, NonPayable, "Appends a zero-initialised `bytes1` and returns a reference to it"),
-            Self::BytesPop => fn_spec!("pop", &[], &[], Fixed, Static, NonPayable, "Removes and deletes the last `bytes1` from the byte array"),
+            Self::Decode => fn_spec!(
+                "decode",
+                &[Bytes],
+                &[],
+                Intrinsic,
+                Static,
+                Pure,
+                "ABI-decodes the given data into the type tuple given as the second argument"
+            ),
+            Self::BytesConcat => fn_spec!(
+                "concat",
+                &[Bytes],
+                &[Bytes],
+                TypedTail,
+                Static,
+                Pure,
+                "Concatenates multiple bytes arrays"
+            ),
+            Self::StringConcat => fn_spec!(
+                "concat",
+                &[String],
+                &[String],
+                TypedTail,
+                Static,
+                Pure,
+                "Concatenates multiple strings"
+            ),
+            Self::Call => fn_spec!(
+                "call",
+                &[Bytes],
+                &[Boolean, Bytes],
+                Fixed,
+                External,
+                Payable,
+                "Low-level CALL with given calldata"
+            ),
+            Self::Delegatecall => fn_spec!(
+                "delegatecall",
+                &[Bytes],
+                &[Boolean, Bytes],
+                Fixed,
+                External,
+                NonPayable,
+                "Low-level DELEGATECALL with given calldata"
+            ),
+            Self::Staticcall => fn_spec!(
+                "staticcall",
+                &[Bytes],
+                &[Boolean, Bytes],
+                Fixed,
+                External,
+                View,
+                "Low-level STATICCALL with given calldata"
+            ),
+            Self::Send => fn_spec!(
+                "send",
+                &[Uint(256)],
+                &[Boolean],
+                Fixed,
+                External,
+                NonPayable,
+                "Sends Ether to the address, returns false on failure"
+            ),
+            Self::Transfer => fn_spec!(
+                "transfer",
+                &[Uint(256)],
+                &[],
+                Fixed,
+                External,
+                NonPayable,
+                "Sends Ether to the address, reverts on failure"
+            ),
+            Self::BytesPushVal => fn_spec!(
+                "push",
+                &[FixedBytes(1)],
+                &[],
+                Fixed,
+                Static,
+                NonPayable,
+                "Pushes a `bytes1` to the end of the byte array"
+            ),
+            Self::BytesPushEmpty => fn_spec!(
+                "push",
+                &[],
+                &[FixedBytes(1)],
+                Fixed,
+                Static,
+                NonPayable,
+                "Appends a zero-initialised `bytes1` and returns a reference to it"
+            ),
+            Self::BytesPop => fn_spec!(
+                "pop",
+                &[],
+                &[],
+                Fixed,
+                Static,
+                NonPayable,
+                "Removes and deletes the last `bytes1` from the byte array"
+            ),
             // The payload supplies params/returns and the doc; only the
             // fixed fields live in the spec.
             Self::ArrayPushVal(_) => fn_spec!("push", &[], &[], Fixed, Static, NonPayable, ""),
@@ -434,10 +640,10 @@ impl BuiltinFn {
     /// The call options this builtin admits as a host — solc gates options
     /// on `FunctionType::Kind`, and the id *is* that tag: only the low-level
     /// `address` calls take options.
-    pub const fn options(self) -> &'static [StaticName] {
+    pub const fn options(self) -> &'static [BuiltinField] {
         match self {
-            Self::Call => &["value", "gas"],
-            Self::Delegatecall | Self::Staticcall => &["gas"],
+            Self::Call => EXTERNAL_CALL_OPTIONS,
+            Self::Delegatecall | Self::Staticcall => &[BuiltinField::CallGas],
             _ => &[],
         }
     }
@@ -486,16 +692,8 @@ impl BuiltinFn {
             }
             _ => {
                 let spec = self.spec();
-                let params = spec
-                    .params
-                    .iter()
-                    .map(|&prim| Type::primitive(db, prim))
-                    .collect();
-                let returns = spec
-                    .returns
-                    .iter()
-                    .map(|&prim| Type::primitive(db, prim))
-                    .collect();
+                let params = spec.params.iter().map(|&prim| Type::primitive(db, prim)).collect();
+                let returns = spec.returns.iter().map(|&prim| Type::primitive(db, prim)).collect();
                 (params, returns)
             }
         }
@@ -535,22 +733,11 @@ impl BuiltinFn {
             Self::Unwrap(id) => {
                 let data = db.udvt_data(id);
                 let underlying = Ty::primitive(db, data.underlying);
-                format!("Unwraps the {} into its underlying {}", data.name, underlying.display(db))
-                    .into()
+                format!("Unwraps the {} into its underlying {}", data.name, underlying.display(db)).into()
             }
-            Self::ArrayPushVal(elem) => {
-                format!("Pushes a {} to the end of the array", elem.display(db)).into()
-            }
-            Self::ArrayPushEmpty(elem) => format!(
-                "Appends a zero-initialised {} and returns a reference to it",
-                elem.display(db)
-            )
-            .into(),
-            Self::ArrayPop(elem) => format!(
-                "Removes the last {} from the array, deleting it",
-                elem.display(db)
-            )
-            .into(),
+            Self::ArrayPushVal(elem) => format!("Pushes a {} to the end of the array", elem.display(db)).into(),
+            Self::ArrayPushEmpty(elem) => format!("Appends a zero-initialised {} and returns a reference to it", elem.display(db)).into(),
+            Self::ArrayPop(elem) => format!("Removes the last {} from the array, deleting it", elem.display(db)).into(),
             _ => self.spec().doc.into(),
         }
     }
@@ -597,10 +784,7 @@ static BLOCK_MEMBERS: [Builtin; 9] = [
     Field(BuiltinField::BlockBlobbasefee),
 ];
 
-static TX_MEMBERS: [Builtin; 2] = [
-    Field(BuiltinField::TxOrigin),
-    Field(BuiltinField::TxGasprice),
-];
+static TX_MEMBERS: [Builtin; 2] = [Field(BuiltinField::TxOrigin), Field(BuiltinField::TxGasprice)];
 
 static ABI_MEMBERS: [Builtin; 6] = [
     Fn(BuiltinFn::Encode),
@@ -653,8 +837,7 @@ static BYTES_TYPE_MEMBERS: [Builtin; 1] = [Fn(BuiltinFn::BytesConcat)];
 
 static STRING_TYPE_MEMBERS: [Builtin; 1] = [Fn(BuiltinFn::StringConcat)];
 
-static FN_EXTERNAL_MEMBERS: [Builtin; 2] =
-    [Field(BuiltinField::FnPtrSelector), Field(BuiltinField::FnAddress)];
+static FN_EXTERNAL_MEMBERS: [Builtin; 2] = [Field(BuiltinField::FnPtrSelector), Field(BuiltinField::FnAddress)];
 
 // MARK: members
 
@@ -690,12 +873,8 @@ impl<'db> BuiltinDb<'db> {
         &GLOBALS
     }
 
-    
     pub fn resolve_global(&self, name: &Name) -> Option<Builtin> {
-        GLOBALS
-            .iter()
-            .find(|global| global.name() == name.as_str())
-            .copied()
+        GLOBALS.iter().find(|global| global.name() == name.as_str()).copied()
     }
 
     /// Every builtin member of `ty` in `ctx` — `Types` is member access on
@@ -719,9 +898,7 @@ impl<'db> BuiltinDb<'db> {
             TyKind::Builtin(id) => Cow::Borrowed(id.members()),
             TyKind::Primitive(Primitive::Bytes) => Cow::Borrowed(&BYTES_TYPE_MEMBERS),
             TyKind::Primitive(Primitive::String) => Cow::Borrowed(&STRING_TYPE_MEMBERS),
-            TyKind::TypeDef(TypeDefId::Udvt(id)) => {
-                Cow::Owned(vec![Fn(BuiltinFn::Wrap(id)), Fn(BuiltinFn::Unwrap(id))])
-            }
+            TyKind::TypeDef(TypeDefId::Udvt(id)) => Cow::Owned(vec![Fn(BuiltinFn::Wrap(id)), Fn(BuiltinFn::Unwrap(id))]),
             _ => Cow::Borrowed(&[]),
         }
     }
@@ -732,9 +909,7 @@ impl<'db> BuiltinDb<'db> {
         let loc = ty.loc(self.db);
         match ty.peel_loc(self.db).kind(self.db) {
             TyKind::Primitive(Primitive::Address) => Cow::Borrowed(&ADDRESS_MEMBERS),
-            TyKind::Primitive(Primitive::AddressPayable) => {
-                Cow::Borrowed(&ADDRESS_PAYABLE_MEMBERS)
-            }
+            TyKind::Primitive(Primitive::AddressPayable) => Cow::Borrowed(&ADDRESS_PAYABLE_MEMBERS),
             TyKind::Primitive(Primitive::Bytes) => self.bytes_members(loc),
             // `string` has no members in Solidity (`s.length` is an error).
             TyKind::Primitive(Primitive::String) => Cow::Borrowed(&[]),
@@ -760,22 +935,15 @@ impl<'db> BuiltinDb<'db> {
         use BuiltinField::*;
         match ty.peel_loc(self.db).kind(self.db) {
             // `type(T).min`/`max` for value types
-            TyKind::Primitive(Primitive::Uint(_) | Primitive::Int(_))
-            | TyKind::TypeDef(TypeDefId::Enum(_)) => {
+            TyKind::Primitive(Primitive::Uint(_) | Primitive::Int(_)) | TyKind::TypeDef(TypeDefId::Enum(_)) => {
                 Cow::Owned(vec![Field(MetaMin(ty)), Field(MetaMax(ty))])
             }
             // `type(C).name`/`creationCode`/`runtimeCode`
             TyKind::TypeDef(TypeDefId::Contract(_)) | TyKind::TypeDef(TypeDefId::Library(_)) => {
-                Cow::Owned(vec![
-                    Field(MetaName(ty)),
-                    Field(CreationCode(ty)),
-                    Field(RuntimeCode(ty)),
-                ])
+                Cow::Owned(vec![Field(MetaName(ty)), Field(CreationCode(ty)), Field(RuntimeCode(ty))])
             }
             // `type(I).name`/`interfaceId`
-            TyKind::TypeDef(TypeDefId::Interface(_)) => {
-                Cow::Owned(vec![Field(MetaName(ty)), Field(InterfaceId(ty))])
-            }
+            TyKind::TypeDef(TypeDefId::Interface(_)) => Cow::Owned(vec![Field(MetaName(ty)), Field(InterfaceId(ty))]),
             _ => Cow::Borrowed(&[]),
         }
     }
@@ -796,15 +964,11 @@ impl<'db> BuiltinDb<'db> {
             Callee::Constructor(_) | Callee::Allocation(_) => return Cow::Borrowed(&[]),
         };
         match kind {
-            CallKind::External => {
-                Cow::Owned(vec![selector, Field(BuiltinField::FnAddress)])
-            }
+            CallKind::External => Cow::Owned(vec![selector, Field(BuiltinField::FnAddress)]),
             // Function type reached via the contract type name or `using` —
             // solc gives `.selector` when the function is part of the
             // external interface.
-            CallKind::ViaType(_)
-            | CallKind::Bound
-            | CallKind::Base(BaseKind::Explicit | BaseKind::Super)
+            CallKind::ViaType(_) | CallKind::Bound | CallKind::Base(BaseKind::Explicit | BaseKind::Super)
                 if matches!(callee, Callee::Fn(id)
                         if matches!(self.db.function_data(id).vis, Visibility::Public | Visibility::External)) =>
             {
@@ -830,12 +994,7 @@ impl<'db> BuiltinDb<'db> {
     /// Array members. `.length` is available on every array; `.push`/`.pop`
     /// only on dynamic arrays stored in storage (solc: "Member `push` is
     /// not available in `uint256[] memory` outside of storage").
-    fn array_members(
-        &self,
-        loc: Option<Location>,
-        size: Option<BigInt>,
-        elem: &Type,
-    ) -> Cow<'static, [Builtin]> {
+    fn array_members(&self, loc: Option<Location>, size: Option<BigInt>, elem: &Type) -> Cow<'static, [Builtin]> {
         if size.is_some() || !loc.is_some_and(Location::is_storage) {
             return Cow::Borrowed(&ARRAY_LENGTH_MEMBERS);
         }
@@ -879,13 +1038,9 @@ struct FnSpec {
     doc: &'static str,
 }
 
-
 struct FieldSpec {
     name: StaticName,
     prim: Option<Primitive>,
     loc: Location,
     doc: &'static str,
 }
-
-
-

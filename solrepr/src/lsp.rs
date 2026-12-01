@@ -11,7 +11,7 @@ use crate::capabilities::view_hir::{ViewHirRequest, view_hir};
 use crate::live_docs::LiveDocs;
 use crate::paths::NormalizedPath;
 use crate::salsa::{Db, File};
-use crate::utilities::log_info;
+use crate::utilities::{Encoding, log_info};
 use crate::worker::Worker;
 use crate::workspace::diff::WorkspaceDiff;
 use crate::workspace::watch::{self, ChangeEvent, Watched};
@@ -61,10 +61,22 @@ impl LspServer {
         let workspace = discover_workspaces(&roots);
         log_info("Workspace discovered");
 
+        // The client's preference is answered before it sends a single position,
+        // so one decision here holds for the session.
+        let encoding = Encoding::negotiate(
+            params
+                .capabilities
+                .general
+                .as_ref()
+                .and_then(|general| general.position_encodings.as_deref())
+                .unwrap_or_default(),
+        );
+
         let ignored_roots: Vec<String> = workspace.ignored_roots.iter().map(|root| root.to_url().to_string()).collect();
 
         let initialize_result = InitializeResult {
             capabilities: ServerCapabilities {
+                position_encoding: Some(encoding.kind()),
                 text_document_sync: Some(TextDocumentSyncCapability::Kind(TextDocumentSyncKind::INCREMENTAL)),
                 hover_provider: Some(HoverProviderCapability::Simple(true)),
                 definition_provider: Some(OneOf::Left(true)),
@@ -110,7 +122,8 @@ impl LspServer {
         watch::register_watchers(&connection.sender, &params, &roots).context("failed to register watched files")?;
         let watch_folders = watch::registers_per_folder(&params);
 
-        let db = Db::new(workspace);
+        let mut db = Db::new(workspace);
+        db.set_encoding(encoding);
         let diagnostics = Worker::spawn("diagnostics", 8, DiagnosticsWorker::default());
         let ws_worker = Worker::spawn("ws", 8, WorkspaceWorker::new(roots, db.workspace()));
         log_info("DB Initialized");
@@ -407,7 +420,7 @@ impl LspServer {
     fn handle_diagnostic_result(&mut self, result: DiagnosticResult) {
         // Closed, evicted, or edited again in the gap after the worker's own
         // coalesce check: the newer edit already queued its own pass.
-        if !self.live_docs.is_live(&result.file) || self.live_docs.version(&result.file) != Some(result.version) {
+        if !self.live_docs.is_current(&result.file, result.version) {
             return;
         }
 

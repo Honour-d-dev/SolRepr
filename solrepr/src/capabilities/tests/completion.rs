@@ -542,7 +542,7 @@ fn incomplete_pair_does_not_discard_completed_named_pairs() {
         })
         .expect("the braced argument should still lower");
     assert_eq!(pairs.len(), 1);
-    assert_eq!(pairs[0].0.as_str(), "alpha");
+    assert_eq!(body.syntax_store.key_name(pairs[0].key).as_str(), "alpha");
 }
 
 #[test]
@@ -570,7 +570,7 @@ fn incomplete_call_option_does_not_discard_completed_options() {
         })
         .expect("the call-options group should still lower");
     assert_eq!(options.len(), 1);
-    assert_eq!(options[0].0.as_str(), "value");
+    assert_eq!(body.syntax_store.key_name(options[0].key).as_str(), "value");
 }
 
 // MARK: Label rendering

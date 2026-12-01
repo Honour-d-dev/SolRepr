@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -65,6 +65,14 @@ for (const path of listed) {
 }
 mkdirSync(resolve(stage, "bin", key), { recursive: true });
 copyFileSync(source, resolve(stage, "bin", key, executable));
+
+// `vsce ls` never lists .vscodeignore, so without this the staged copy makes vsce
+// warn that neither .vscodeignore nor a package.json "files" entry exists. Mirror
+// the root rules and re-include bin/, which is the one thing this package adds.
+writeFileSync(
+    resolve(stage, ".vscodeignore"),
+    `${readFileSync(resolve(extensionRoot, ".vscodeignore"), "utf8")}\n!bin/**\n`,
+);
 
 execFileSync(
     process.execPath,

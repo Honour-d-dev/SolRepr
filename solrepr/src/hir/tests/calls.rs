@@ -1,5 +1,5 @@
 use super::*;
-use crate::hir::builtins::BuiltinFn;
+use crate::hir::builtins::{BuiltinField, BuiltinFn};
 use crate::hir::resolution::Callable;
 
 /// An overload set is usable as a callee but is not a value — solc's "No
@@ -21,10 +21,7 @@ fn bare_overload_set_is_reported_but_a_call_is_not() {
     assert!(
         ok.diagnostics.is_empty(),
         "{:?}",
-        ok.diagnostics
-            .iter()
-            .map(SemanticDiagnostic::code)
-            .collect::<Vec<_>>(),
+        ok.diagnostics.iter().map(SemanticDiagnostic::code).collect::<Vec<_>>(),
     );
 
     let bad = named_function_inference(&db, file, "bad");
@@ -35,10 +32,7 @@ fn bare_overload_set_is_reported_but_a_call_is_not() {
                 if message.contains("no matching declaration")
         )),
         "{:?}",
-        bad.diagnostics
-            .iter()
-            .map(SemanticDiagnostic::code)
-            .collect::<Vec<_>>(),
+        bad.diagnostics.iter().map(SemanticDiagnostic::code).collect::<Vec<_>>(),
     );
 }
 
@@ -65,11 +59,7 @@ fn external_calls_normalize_calldata_parameters_to_memory() {
     for source in accepted {
         let (db, file) = make_test_db(source);
         let inference = named_function_inference(&db, file, "f");
-        assert!(
-            inference.diagnostics.is_empty(),
-            "{source}: {:?}",
-            codes(&inference)
-        );
+        assert!(inference.diagnostics.is_empty(), "{source}: {:?}", codes(&inference));
     }
 
     // `L.f(m)` where `f` is `internal` — a jump, so `calldata` stays strict.
@@ -126,11 +116,7 @@ fn encode_call_accepts_only_external_targets() {
     for source in accepted {
         let (db, file) = make_test_db(source);
         let inference = named_function_inference(&db, file, "f");
-        assert!(
-            inference.diagnostics.is_empty(),
-            "{source}: {:?}",
-            codes(&inference)
-        );
+        assert!(inference.diagnostics.is_empty(), "{source}: {:?}", codes(&inference));
     }
 
     let rejected = [
@@ -173,8 +159,7 @@ fn encode_call_accepts_only_external_targets() {
 /// report; a `FnPtr` element is valid Solidity and still a tracked gap.
 #[test]
 fn non_function_callee_without_a_resolution_is_reported() {
-    let (db, file) =
-        make_test_db("contract C { function f(uint[] memory a) external { a[0](1); } }");
+    let (db, file) = make_test_db("contract C { function f(uint[] memory a) external { a[0](1); } }");
     let inference = function_inference(&db, file);
     assert!(
         inference.diagnostics.iter().any(|diagnostic| matches!(
@@ -213,17 +198,17 @@ fn callee_failures_do_not_cascade() {
 
     let (db, file) = make_test_db("contract C { function f() external { missingName; } }");
     let inference = function_inference(&db, file);
-    assert!(inference.diagnostics.iter().any(|diagnostic| {
-        matches!(diagnostic, SemanticDiagnostic::UnresolvedName { name, .. } if name == "missingName")
-    }));
-
-    let (db, file) = make_test_db(
-        "contract C { function f(Missing value) internal {} function g() external { f(); } }",
+    assert!(
+        inference
+            .diagnostics
+            .iter()
+            .any(|diagnostic| { matches!(diagnostic, SemanticDiagnostic::UnresolvedName { name, .. } if name == "missingName") })
     );
+
+    let (db, file) = make_test_db("contract C { function f(Missing value) internal {} function g() external { f(); } }");
     let inference = last_function_inference(&db, file);
     assert!(inference.diagnostics.iter().any(|diagnostic| {
-        matches!(diagnostic, SemanticDiagnostic::UnresolvedType { .. })
-            || matches!(diagnostic, SemanticDiagnostic::InferenceFailure { .. })
+        matches!(diagnostic, SemanticDiagnostic::UnresolvedType { .. }) || matches!(diagnostic, SemanticDiagnostic::InferenceFailure { .. })
     }));
 }
 
@@ -232,20 +217,17 @@ fn callee_failures_do_not_cascade() {
 /// references assignable to pointers and calls assignable to their result.
 #[test]
 fn a_reference_types_as_the_function_a_call_as_the_return() {
-    let (db, file) = make_test_db(
-        "contract C { function f() public returns (uint) { return 1; } function g() external { f; uint x = f(); } }",
-    );
+    let (db, file) =
+        make_test_db("contract C { function f() public returns (uint) { return 1; } function g() external { f; uint x = f(); } }");
     let inference = last_function_inference(&db, file);
     assert!(
         expr_results(&inference).any(|(_, ty, resolution)| {
-            matches!(resolution, Some(Resolution::Callable(_)))
-                && matches!(ty.kind(&db), TyKind::Function { .. })
+            matches!(resolution, Some(Resolution::Callable(_))) && matches!(ty.kind(&db), TyKind::Function { .. })
         }),
         "a bare reference should keep a function-pointer type"
     );
     assert!(
-        expr_results(&inference)
-            .any(|(_, ty, _)| matches!(ty.kind(&db), TyKind::Primitive(Primitive::Uint(_)))),
+        expr_results(&inference).any(|(_, ty, _)| matches!(ty.kind(&db), TyKind::Primitive(Primitive::Uint(_)))),
         "the call should type as the declared return"
     );
 }
@@ -265,20 +247,12 @@ fn overload_resolution_selects_the_only_convertible_candidate() {
     // uint16 → uint8 is not an implicit conversion, uint16 → uint32 is,
     // so the uint32 overload must win and the call must type as uint32.
     let call_result = expr_results(&inference).find_map(|(_, ty, resolution)| match resolution {
-        Some(Resolution::Callable(c))
-            if c.bound() == 0 && matches!(ty.kind(&db), TyKind::Primitive(Primitive::Uint(32))) =>
-        {
-            Some(())
-        }
+        Some(Resolution::Callable(c)) if c.bound() == 0 && matches!(ty.kind(&db), TyKind::Primitive(Primitive::Uint(32))) => Some(()),
         _ => None,
     });
-    assert!(
-        call_result.is_some(),
-        "expected the uint32 overload to be selected"
-    );
+    assert!(call_result.is_some(), "expected the uint32 overload to be selected");
     assert!(!inference.diagnostics.iter().any(|d| {
-        matches!(d, SemanticDiagnostic::AmbiguousOverload { .. })
-            || matches!(d, SemanticDiagnostic::NoMatchingOverload { .. })
+        matches!(d, SemanticDiagnostic::AmbiguousOverload { .. }) || matches!(d, SemanticDiagnostic::NoMatchingOverload { .. })
     }));
 }
 
@@ -295,9 +269,10 @@ fn ambiguous_overload_keeps_callable_candidates() {
     );
     let inference = named_function_inference(&db, file, "g");
     assert!(
-        inference.diagnostics.iter().any(|diagnostic| {
-            matches!(diagnostic, SemanticDiagnostic::AmbiguousOverload { .. })
-        })
+        inference
+            .diagnostics
+            .iter()
+            .any(|diagnostic| { matches!(diagnostic, SemanticDiagnostic::AmbiguousOverload { .. }) })
     );
     // The call reports its own ambiguity; it must not also collect the
     // bare-overload-set failure from the `Rvalue` check.
@@ -310,9 +285,10 @@ fn ambiguous_overload_keeps_callable_candidates() {
         "{:?}",
         codes(&inference),
     );
-    assert!(expr_results(&inference).any(|(_, _, resolution)| {
-        matches!(resolution, Some(Resolution::Callables(callables)) if callables.len() == 2)
-    }));
+    assert!(
+        expr_results(&inference)
+            .any(|(_, _, resolution)| { matches!(resolution, Some(Resolution::Callables(callables)) if callables.len() == 2) })
+    );
 }
 
 #[test]
@@ -360,9 +336,7 @@ fn multi_value_returns_type_as_tuples() {
         let (db, file) = make_test_db(source);
         let inference = named_function_inference(&db, file, function);
         assert!(
-            expr_results(&inference).any(|(_, ty, _)| {
-                matches!(ty.kind(&db), TyKind::Tuple(tuple) if tuple.elements.len() == 2)
-            }),
+            expr_results(&inference).any(|(_, ty, _)| { matches!(ty.kind(&db), TyKind::Tuple(tuple) if tuple.elements.len() == 2) }),
             "{source}: expected the call to type as a two-element tuple"
         );
     }
@@ -412,15 +386,10 @@ fn function_pointer_calls_dispatch_on_the_pointer_type() {
     assert!(
         inference.diagnostics.is_empty(),
         "unexpected: {:?}",
-        inference
-            .diagnostics
-            .iter()
-            .map(SemanticDiagnostic::code)
-            .collect::<Vec<_>>()
+        inference.diagnostics.iter().map(SemanticDiagnostic::code).collect::<Vec<_>>()
     );
     assert!(
-        expr_results(&inference)
-            .any(|(_, ty, _)| { matches!(ty.kind(&db), TyKind::Primitive(Primitive::Uint(256))) }),
+        expr_results(&inference).any(|(_, ty, _)| { matches!(ty.kind(&db), TyKind::Primitive(Primitive::Uint(256))) }),
         "the pointer calls should produce the pointer's return type"
     );
 }
@@ -490,9 +459,10 @@ fn cast_member_calls_are_invocable() {
             matches!(diagnostic, SemanticDiagnostic::UnresolvedMember { member: m, .. }
                 if m == member)
         }));
-        assert!(expr_results(&inference).any(|(_, _, resolution)| {
-            matches!(resolution, Some(Resolution::Callable(callable)) if callable.bound() == 0)
-        }));
+        assert!(
+            expr_results(&inference)
+                .any(|(_, _, resolution)| { matches!(resolution, Some(Resolution::Callable(callable)) if callable.bound() == 0) })
+        );
     }
 }
 
@@ -514,11 +484,7 @@ fn emit_and_revert_calls_type_as_void() {
             "#,
     );
     let inference = named_function_inference(&db, file, "f");
-    assert!(
-        inference.diagnostics.is_empty(),
-        "{:?}",
-        codes(&inference)
-    );
+    assert!(inference.diagnostics.is_empty(), "{:?}", codes(&inference));
     assert!(expr_results(&inference).any(|(_, ty, resolution)| {
         matches!(resolution, Some(Resolution::Callable(c))
             if matches!(c.def(), Some(DefId::Event(_))))
@@ -566,11 +532,7 @@ fn modifier_invocation_produces_no_diagnostics() {
     assert!(
         inference.diagnostics.is_empty(),
         "{:?}",
-        inference
-            .diagnostics
-            .iter()
-            .map(SemanticDiagnostic::code)
-            .collect::<Vec<_>>()
+        inference.diagnostics.iter().map(SemanticDiagnostic::code).collect::<Vec<_>>()
     );
 }
 
@@ -581,18 +543,9 @@ fn modifier_invocation_produces_no_diagnostics() {
 #[test]
 fn invocation_category_is_checked_at_the_statement() {
     let cases: &[(&str, &str)] = &[
-        (
-            "contract C { function f() public { emit f(); } }",
-            "an event",
-        ),
-        (
-            "contract C { function f() public { revert f(); } }",
-            "an error",
-        ),
-        (
-            "contract C { function g() internal {} function f() external g() {} }",
-            "a modifier",
-        ),
+        ("contract C { function f() public { emit f(); } }", "an event"),
+        ("contract C { function f() public { revert f(); } }", "an error"),
+        ("contract C { function g() internal {} function f() external g() {} }", "a modifier"),
     ];
     for (source, what) in cases {
         let (db, file) = make_test_db(source);
@@ -654,11 +607,7 @@ fn abi_decode_produces_the_named_types() {
             "#,
     );
     let inference = named_function_inference(&db, file, "f");
-    assert!(
-        inference.diagnostics.is_empty(),
-        "{:?}",
-        codes(&inference)
-    );
+    assert!(inference.diagnostics.is_empty(), "{:?}", codes(&inference));
     assert!(
         expr_results(&inference).any(|(_, ty, resolution)| {
             matches!(resolution, Some(Resolution::Callable(c))
@@ -716,14 +665,10 @@ fn call_options_are_validated_and_do_not_drop_the_call() {
     assert!(
         ok.diagnostics.is_empty(),
         "{:?}",
-        ok.diagnostics
-            .iter()
-            .map(SemanticDiagnostic::code)
-            .collect::<Vec<_>>()
+        ok.diagnostics.iter().map(SemanticDiagnostic::code).collect::<Vec<_>>()
     );
     assert!(
-        expr_results(&ok)
-            .any(|(_, ty, _)| { matches!(ty.kind(&db), TyKind::Primitive(Primitive::Uint(256))) }),
+        expr_results(&ok).any(|(_, ty, _)| { matches!(ty.kind(&db), TyKind::Primitive(Primitive::Uint(256))) }),
         "expected `this.f{{value: 1}}(2)` to type as the call result"
     );
 
@@ -734,11 +679,7 @@ fn call_options_are_validated_and_do_not_drop_the_call() {
     assert!(
         builtin.diagnostics.is_empty(),
         "{:?}",
-        builtin
-            .diagnostics
-            .iter()
-            .map(SemanticDiagnostic::code)
-            .collect::<Vec<_>>()
+        builtin.diagnostics.iter().map(SemanticDiagnostic::code).collect::<Vec<_>>()
     );
 
     let internal = named_function_inference(&db, file, "internal_options");
@@ -747,11 +688,7 @@ fn call_options_are_validated_and_do_not_drop_the_call() {
             SemanticDiagnostic::InferenceFailure { message, .. }
             if message.contains("external function calls"))),
         "{:?}",
-        internal
-            .diagnostics
-            .iter()
-            .map(SemanticDiagnostic::code)
-            .collect::<Vec<_>>()
+        internal.diagnostics.iter().map(SemanticDiagnostic::code).collect::<Vec<_>>()
     );
 
     let unknown = named_function_inference(&db, file, "unknown_option");
@@ -760,11 +697,7 @@ fn call_options_are_validated_and_do_not_drop_the_call() {
             SemanticDiagnostic::InferenceFailure { message, .. }
             if message.contains("unknown call option"))),
         "{:?}",
-        unknown
-            .diagnostics
-            .iter()
-            .map(SemanticDiagnostic::code)
-            .collect::<Vec<_>>()
+        unknown.diagnostics.iter().map(SemanticDiagnostic::code).collect::<Vec<_>>()
     );
 
     // `salt` exists only on a contract creation.
@@ -811,15 +744,10 @@ fn call_options_apply_to_the_selected_overload() {
     assert!(
         inference.diagnostics.is_empty(),
         "{:?}",
-        inference
-            .diagnostics
-            .iter()
-            .map(SemanticDiagnostic::code)
-            .collect::<Vec<_>>()
+        inference.diagnostics.iter().map(SemanticDiagnostic::code).collect::<Vec<_>>()
     );
     assert!(
-        expr_results(&inference)
-            .any(|(_, ty, _)| { matches!(ty.kind(&db), TyKind::Primitive(Primitive::Uint(256))) }),
+        expr_results(&inference).any(|(_, ty, _)| { matches!(ty.kind(&db), TyKind::Primitive(Primitive::Uint(256))) }),
         "expected `this.f{{value: 1}}(2)` to select the `uint256` overload"
     );
 
@@ -840,11 +768,7 @@ fn call_options_apply_to_the_selected_overload() {
             SemanticDiagnostic::InferenceFailure { message, .. }
             if message.contains("external function calls"))),
         "{:?}",
-        inference
-            .diagnostics
-            .iter()
-            .map(SemanticDiagnostic::code)
-            .collect::<Vec<_>>()
+        inference.diagnostics.iter().map(SemanticDiagnostic::code).collect::<Vec<_>>()
     );
 }
 
@@ -1009,22 +933,13 @@ fn require_checks_its_arguments() {
                 }
             }
             "#,
-            |d| {
-                matches!(
-                    d,
-                    SemanticDiagnostic::InvalidArgumentCount { actual: 3, .. }
-                )
-            },
+            |d| matches!(d, SemanticDiagnostic::InvalidArgumentCount { actual: 3, .. }),
         ),
     ];
     for (source, expected) in rejects {
         let (db, file) = make_test_db(source);
         let inference = named_function_inference(&db, file, "f");
-        assert!(
-            inference.diagnostics.iter().any(expected),
-            "{source}: {:?}",
-            codes(&inference)
-        );
+        assert!(inference.diagnostics.iter().any(expected), "{source}: {:?}", codes(&inference));
     }
 }
 
@@ -1094,11 +1009,7 @@ fn abi_decode_checks_both_arguments() {
         let (db, file) = make_test_db(source);
         let function = if source.contains("bad") { "bad" } else { "f" };
         let inference = named_function_inference(&db, file, function);
-        assert!(
-            inference.diagnostics.iter().any(expected),
-            "{source}: {:?}",
-            codes(&inference)
-        );
+        assert!(inference.diagnostics.iter().any(expected), "{source}: {:?}", codes(&inference));
     }
 }
 
@@ -1168,11 +1079,7 @@ fn a_cast_takes_exactly_one_argument() {
     }
     for name in ["ok", "struct_ctor"] {
         let inference = named_function_inference(&db, file, name);
-        assert!(
-            inference.diagnostics.is_empty(),
-            "{name}: {:?}",
-            codes(&inference)
-        );
+        assert!(inference.diagnostics.is_empty(), "{name}: {:?}", codes(&inference));
     }
 }
 
@@ -1197,18 +1104,11 @@ fn callee_state_mutability_is_enforced() {
     );
     for name in ["viewOk", "pureOk", "payableOk"] {
         let inference = named_function_inference(&db, file, name);
-        assert!(
-            inference.diagnostics.is_empty(),
-            "{name}: {:?}",
-            codes(&inference)
-        );
+        assert!(inference.diagnostics.is_empty(), "{name}: {:?}", codes(&inference));
     }
     // Calling a non-`view` function modifies state; calling a `view` function
     // only reads, so a `pure` caller is short of `view`, not of `nonpayable`.
-    for (name, required) in [
-        ("viewBad", Mutability::NonPayable),
-        ("pureBad", Mutability::View),
-    ] {
+    for (name, required) in [("viewBad", Mutability::NonPayable), ("pureBad", Mutability::View)] {
         let inference = named_function_inference(&db, file, name);
         assert!(
             inference.diagnostics.iter().any(|d| matches!(d,
@@ -1240,8 +1140,13 @@ fn pure_rejects_state_and_environment_reads() {
     for name in ["f", "g", "h"] {
         let inference = named_function_inference(&db, file, name);
         assert!(
-            inference.diagnostics.iter().any(|d| matches!(d,
-                SemanticDiagnostic::StateMutability { required: Mutability::View, .. })),
+            inference.diagnostics.iter().any(|d| matches!(
+                d,
+                SemanticDiagnostic::StateMutability {
+                    required: Mutability::View,
+                    ..
+                }
+            )),
             "{name}: {:?}",
             codes(&inference)
         );
@@ -1413,10 +1318,7 @@ fn failures(body: &str) -> Vec<String> {
 
 fn accepted(body: &str) {
     let codes = run(body);
-    assert!(
-        codes.is_empty(),
-        "`{body}` should be accepted, got {codes:?}"
-    );
+    assert!(codes.is_empty(), "`{body}` should be accepted, got {codes:?}");
 }
 
 /// Every case is verified against solc 0.8.34. The group is one expression,
@@ -1431,10 +1333,7 @@ fn named_arguments_bind_by_name_in_declaration_order() {
     let (db, file) = make_test_db(&NAMED_FIXTURE.replace("@BODY@", "uint x = f({b: 2, a: 1});"));
     let inference = named_function_inference(&db, file, "h");
     assert!(inference.diagnostics.is_empty());
-    assert!(
-        expr_results(&inference)
-            .any(|(_, ty, _)| matches!(ty.kind(&db), TyKind::Primitive(Primitive::Uint(256))))
-    );
+    assert!(expr_results(&inference).any(|(_, ty, _)| matches!(ty.kind(&db), TyKind::Primitive(Primitive::Uint(256)))));
 
     let DefId::Function(id) = find_function(&db, file, "h") else {
         panic!("fixture declares h")
@@ -1460,6 +1359,392 @@ fn named_arguments_bind_by_name_in_declaration_order() {
         })
         .expect("the fixture has a call");
     assert!(matches!(body.syntax_store.exprs[call], Expr::Ident(_)));
+}
+
+/// A named argument's key lowers as its own expression with a registered
+/// range, so the call checker can later bind it to the parameter it names.
+/// Nothing resolves it yet — that lands with the binding.
+#[test]
+fn a_named_argument_key_is_an_expression_with_a_range() {
+    let (db, file) = make_test_db(
+        r#"
+            contract C {
+                function f(uint alpha) internal pure returns (uint) { return alpha; }
+                function probe() external pure returns (uint) { return f({alpha: 1}); }
+            }
+            "#,
+    );
+    let DefId::Function(id) = find_function(&db, file, "probe") else {
+        panic!("fixture declares probe")
+    };
+    let owner = BodyOwnerId::Function(id);
+    let body = db.body_map(owner);
+    let group = body
+        .syntax_store
+        .exprs
+        .iter()
+        .find_map(|(_, expr)| match expr {
+            Expr::NamedArgs(named) => Some(named.clone()),
+            _ => None,
+        })
+        .expect("the fixture has a named group");
+    assert_eq!(group.len(), 1);
+    let arg = &group[0];
+
+    assert_eq!(body.syntax_store.key_name(arg.key).as_str(), "alpha");
+    assert!(matches!(&body.syntax_store.exprs[arg.key], Expr::Key(_)));
+    assert!(!matches!(&body.syntax_store.exprs[arg.value], Expr::Key(_)));
+
+    let source_map = db.body_source_map(owner);
+    let range = source_map.expr_ranges.get(arg.key).copied().expect("the key has a range");
+    assert_eq!(source_map.range_to_semantic.get(&range), Some(&SemanticId::Expr(arg.key)));
+}
+
+/// The fixture's single braced group, lowered.
+fn named_group_of(db: &Db, owner: BodyOwnerId) -> NamedValues {
+    db.body_map(owner)
+        .syntax_store
+        .exprs
+        .iter()
+        .find_map(|(_, expr)| match expr {
+            Expr::NamedArgs(named) => Some(named.clone()),
+            _ => None,
+        })
+        .expect("the fixture has a named group")
+}
+
+/// A key's identity is the parameter the call bound it to — a resolution the
+/// resolver could never produce, since the key is not a name in scope.
+#[test]
+fn a_named_argument_key_resolves_to_its_parameter() {
+    let (db, file) = make_test_db(
+        r#"
+            contract C {
+                function f(uint alpha, bool beta) internal pure returns (uint) { return alpha; }
+                function probe() external pure returns (uint) { return f({beta: true, alpha: 1}); }
+            }
+            "#,
+    );
+    let DefId::Function(probe) = find_function(&db, file, "probe") else {
+        panic!("fixture declares probe")
+    };
+    let body = db.body_map(BodyOwnerId::Function(probe));
+    let group = named_group_of(&db, BodyOwnerId::Function(probe));
+    let inference = named_function_inference(&db, file, "probe");
+
+    let f = find_function(&db, file, "f");
+    let DefId::Function(f_id) = f else { panic!("f is a function") };
+    let params = db.function_data(f_id).args.clone();
+
+    for arg in group.iter() {
+        let name = body.syntax_store.key_name(arg.key).clone();
+        let expected = match name.as_str() {
+            "alpha" => params[0],
+            "beta" => params[1],
+            other => panic!("unexpected key `{other}`"),
+        };
+        let Some(Resolution::Local(local)) = inference.expr_resolutions.get(arg.key) else {
+            panic!("key `{name}` should resolve to its parameter");
+        };
+        assert_eq!(local.owner, f);
+        assert_eq!(local.id, expected, "key `{name}` must name its own parameter");
+        let ty = inference.expr_types.get(arg.key).copied().expect("the key has a type");
+        match name.as_str() {
+            "alpha" => assert!(matches!(ty.kind(&db), TyKind::Primitive(Primitive::Uint(256)))),
+            "beta" => assert!(matches!(ty.kind(&db), TyKind::Primitive(Primitive::Boolean))),
+            _ => unreachable!(),
+        }
+    }
+}
+
+/// Two declarations accept the same key, so no single parameter owns it — the
+/// same rule rename applies to tied occurrences.
+#[test]
+fn a_tied_overload_leaves_named_argument_keys_unresolved() {
+    let (db, file) = make_test_db(
+        r#"
+            contract C {
+                function ov(uint a) internal pure returns (uint) { return a; }
+                function ov(bool a) internal pure returns (uint) { return a ? 1 : 0; }
+                function probe() external pure returns (uint) { return ov({a: 1}); }
+            }
+            "#,
+    );
+    let DefId::Function(probe) = find_function(&db, file, "probe") else {
+        panic!("fixture declares probe")
+    };
+    let group = named_group_of(&db, BodyOwnerId::Function(probe));
+    let inference = named_function_inference(&db, file, "probe");
+    for arg in group.iter() {
+        assert!(
+            inference.expr_resolutions.get(arg.key).is_none(),
+            "a tied call names no single parameter"
+        );
+    }
+}
+
+/// A duplicate is already an error, so no key gets to claim the parameter.
+#[test]
+fn duplicate_keys_stay_unresolved() {
+    let (db, file) = make_test_db(
+        r#"
+            contract C {
+                function f(uint a, uint b) internal pure returns (uint) { return a + b; }
+                function probe() external pure returns (uint) { return f({a: 1, a: 2}); }
+            }
+            "#,
+    );
+    let DefId::Function(probe) = find_function(&db, file, "probe") else {
+        panic!("fixture declares probe")
+    };
+    let group = named_group_of(&db, BodyOwnerId::Function(probe));
+    let inference = named_function_inference(&db, file, "probe");
+    for arg in group.iter() {
+        assert!(
+            inference.expr_resolutions.get(arg.key).is_none(),
+            "a repeated key resolves to nothing"
+        );
+    }
+}
+
+/// Named-argument syntax supplies *every* parameter by name, so one unnamed
+/// parameter makes the whole group unwritable — and the refusal has to say that,
+/// rather than blaming a key that is spelled correctly.
+#[test]
+fn a_callable_with_an_unnamed_parameter_cannot_be_named() {
+    let (db, file) = make_test_db(
+        r#"
+            contract C {
+                function all(uint) internal pure returns (uint) { return 0; }
+                function mixed(uint, bool b) internal pure returns (bool) { return b; }
+                function probe() external pure {
+                    all({x: 1});
+                    mixed({b: true});
+                }
+            }
+            "#,
+    );
+    let DefId::Function(probe) = find_function(&db, file, "probe") else {
+        panic!("fixture declares probe")
+    };
+    let inference = named_function_inference(&db, file, "probe");
+
+    let messages: Vec<_> = inference
+        .diagnostics
+        .iter()
+        .filter_map(|diagnostic| match diagnostic {
+            SemanticDiagnostic::InferenceFailure { message, .. } => Some(message.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(messages.len(), 2, "{messages:?}");
+    for message in &messages {
+        assert!(message.contains("the declaration has no parameter names"), "{message}");
+    }
+
+    // Neither group names anything: the parameter list cannot be written at all.
+    let body = db.body_map(BodyOwnerId::Function(probe));
+    let mut groups = 0;
+    for (_, expr) in body.syntax_store.exprs.iter() {
+        let Expr::NamedArgs(named) = expr else {
+            continue;
+        };
+        groups += 1;
+        for arg in named.iter() {
+            assert!(
+                inference.expr_resolutions.get(arg.key).is_none(),
+                "a key in an unwritable group resolves to nothing"
+            );
+        }
+    }
+    assert_eq!(groups, 2, "the fixture writes two named groups");
+}
+
+/// A `using`-attached function's receiver is not a named parameter, so the key
+/// names the declaration after it.
+#[test]
+fn a_bound_receiver_is_not_a_named_parameter() {
+    let (db, file) = make_test_db(
+        r#"
+            library L {
+                function inc(uint self, uint by) internal pure returns (uint) { return self + by; }
+            }
+            contract C {
+                using L for uint;
+                function probe(uint x) external pure returns (uint) { return x.inc({by: 1}); }
+            }
+            "#,
+    );
+    let DefId::Function(probe) = find_function(&db, file, "probe") else {
+        panic!("fixture declares probe")
+    };
+    let body = db.body_map(BodyOwnerId::Function(probe));
+    let group = named_group_of(&db, BodyOwnerId::Function(probe));
+    let inference = named_function_inference(&db, file, "probe");
+
+    let inc = find_function(&db, file, "inc");
+    let DefId::Function(inc_id) = inc else {
+        panic!("inc is a function")
+    };
+    let params = db.function_data(inc_id).args.clone();
+    assert_eq!(group.len(), 1);
+    let arg = &group[0];
+    assert_eq!(body.syntax_store.key_name(arg.key).as_str(), "by");
+    let Some(Resolution::Local(local)) = inference.expr_resolutions.get(arg.key) else {
+        panic!("the key should resolve to `by`");
+    };
+    assert_eq!(local.owner, inc);
+    assert_eq!(local.id, params[1], "`self` is bound, so `by` is the second parameter");
+}
+
+/// A struct-construction key denotes the field it names.
+#[test]
+fn a_struct_construction_key_resolves_to_its_field() {
+    let (db, file) = make_test_db(
+        r#"
+            contract C {
+                struct S { uint x; bool y; }
+                function probe() external pure returns (S memory) { return S({y: true, x: 1}); }
+            }
+            "#,
+    );
+    let DefId::Function(probe) = find_function(&db, file, "probe") else {
+        panic!("fixture declares probe")
+    };
+    let body = db.body_map(BodyOwnerId::Function(probe));
+    let group = named_group_of(&db, BodyOwnerId::Function(probe));
+    let inference = named_function_inference(&db, file, "probe");
+
+    let s = db
+        .file_def_map(file)
+        .defs
+        .keys()
+        .find_map(|def| match def {
+            DefId::Struct(id) if def_name(&db, *def) == "S" => Some(*id),
+            _ => None,
+        })
+        .expect("fixture declares S");
+    let fields = db.struct_data(s).fields.iter().map(|(id, _)| id).collect::<Vec<_>>();
+
+    for arg in group.iter() {
+        let name = body.syntax_store.key_name(arg.key).clone();
+        let expected = match name.as_str() {
+            "x" => fields[0],
+            "y" => fields[1],
+            other => panic!("unexpected key `{other}`"),
+        };
+        let Some(Resolution::Field(crate::hir::resolution::Field::Struct(owner, field))) = inference.expr_resolutions.get(arg.key) else {
+            panic!("key `{name}` should resolve to its field");
+        };
+        assert_eq!(*owner, DefId::Struct(s));
+        assert_eq!(*field, expected, "key `{name}` must name its own field");
+        let ty = inference.expr_types.get(arg.key).copied().expect("the key has a type");
+        match name.as_str() {
+            "x" => assert!(matches!(ty.kind(&db), TyKind::Primitive(Primitive::Uint(256)))),
+            "y" => assert!(matches!(ty.kind(&db), TyKind::Primitive(Primitive::Boolean))),
+            _ => unreachable!(),
+        }
+    }
+}
+
+/// An unknown field name is already an error, so no key claims a field.
+#[test]
+fn an_unknown_struct_field_key_stays_unresolved() {
+    let (db, file) = make_test_db(
+        r#"
+            contract C {
+                struct S { uint x; bool y; }
+                function probe() external pure returns (S memory) { return S({z: 1, y: true}); }
+            }
+            "#,
+    );
+    let DefId::Function(probe) = find_function(&db, file, "probe") else {
+        panic!("fixture declares probe")
+    };
+    let group = named_group_of(&db, BodyOwnerId::Function(probe));
+    let inference = named_function_inference(&db, file, "probe");
+    for arg in group.iter() {
+        assert!(
+            inference.expr_resolutions.get(arg.key).is_none(),
+            "a key naming no field resolves to nothing"
+        );
+    }
+}
+
+/// The fixture's single call-options group, lowered.
+fn call_options_of(db: &Db, owner: BodyOwnerId) -> NamedValues {
+    db.body_map(owner)
+        .syntax_store
+        .exprs
+        .iter()
+        .find_map(|(_, expr)| match expr {
+            Expr::CallOptions { options, .. } => Some(options.clone()),
+            _ => None,
+        })
+        .expect("the fixture has a call-options group")
+}
+
+/// A call-option key denotes the builtin option it names.
+#[test]
+fn call_option_keys_resolve_to_their_builtin_fields() {
+    let (db, file) = make_test_db(
+        r#"
+            contract C {
+                function g() public payable {}
+                function probe() external { this.g{ value: 1, gas: 2 }(); }
+            }
+            "#,
+    );
+    let DefId::Function(probe) = find_function(&db, file, "probe") else {
+        panic!("fixture declares probe")
+    };
+    let body = db.body_map(BodyOwnerId::Function(probe));
+    let options = call_options_of(&db, BodyOwnerId::Function(probe));
+    let inference = named_function_inference(&db, file, "probe");
+    assert_eq!(options.len(), 2);
+
+    for arg in options.iter() {
+        let name = body.syntax_store.key_name(arg.key).clone();
+        let Some(Resolution::Field(crate::hir::resolution::Field::Builtin(field))) = inference.expr_resolutions.get(arg.key) else {
+            panic!("option `{name}` should resolve to its builtin field");
+        };
+        match name.as_str() {
+            "value" => assert!(matches!(field, BuiltinField::CallValue)),
+            "gas" => assert!(matches!(field, BuiltinField::CallGas)),
+            other => panic!("unexpected option `{other}`"),
+        }
+        let ty = inference.expr_types.get(arg.key).copied().expect("the key has a type");
+        assert!(matches!(ty.kind(&db), TyKind::Primitive(Primitive::Uint(256))));
+    }
+}
+
+/// `salt` is a creation-only option, and still denotes its builtin.
+#[test]
+fn a_creation_option_key_resolves_to_its_builtin_field() {
+    let (db, file) = make_test_db(
+        r#"
+            contract B { constructor() payable {} }
+            contract C {
+                function probe() external { new B{ salt: bytes32(0) }(); }
+            }
+            "#,
+    );
+    let DefId::Function(probe) = find_function(&db, file, "probe") else {
+        panic!("fixture declares probe")
+    };
+    let body = db.body_map(BodyOwnerId::Function(probe));
+    let options = call_options_of(&db, BodyOwnerId::Function(probe));
+    let inference = named_function_inference(&db, file, "probe");
+    assert_eq!(options.len(), 1);
+
+    let arg = &options[0];
+    assert_eq!(body.syntax_store.key_name(arg.key).as_str(), "salt");
+    let Some(Resolution::Field(crate::hir::resolution::Field::Builtin(field))) = inference.expr_resolutions.get(arg.key) else {
+        panic!("`salt` should resolve to its builtin field");
+    };
+    assert!(matches!(field, BuiltinField::CallSalt));
+    let ty = inference.expr_types.get(arg.key).copied().expect("the key has a type");
+    assert!(matches!(ty.kind(&db), TyKind::Primitive(Primitive::FixedBytes(32))));
 }
 
 /// A named call reaches every kind whose declaration has parameter names.
@@ -1529,6 +1814,11 @@ fn named_arguments_are_refused_where_there_are_no_parameter_names() {
             .iter()
             .any(|message| message.contains("arbitrary parameters"))
     );
+    // A contract with no declared constructor is *nameable* with no parameters —
+    // a different answer from "no names at all": the group is well-formed and
+    // only its count is wrong.
+    assert!(run("C c = new C({a: 1});").contains(&DiagnosticCode::InvalidArgumentCount));
+    accepted("C c = new C({});");
 }
 
 /// A `using`-attached function's receiver is implicit — the member access
@@ -1656,11 +1946,7 @@ fn non_instantiable_targets_report_solc_messages() {
             "`{function}` should report {expected:?}: {messages:?}",
         );
     }
-    assert!(
-        named_function_inference(&db, file, "concrete")
-            .diagnostics
-            .is_empty(),
-    );
+    assert!(named_function_inference(&db, file, "concrete").diagnostics.is_empty(),);
 }
 
 /// Bare `new C` denotes the constructor itself: a *special function* whose
@@ -1792,10 +2078,7 @@ fn array_allocation_accepts_the_shapes_solc_does() {
         "bytes memory b = new bytes(n8);",
     ] {
         let codes = run_alloc(body);
-        assert!(
-            codes.is_empty(),
-            "`{body}` should be accepted, got {codes:?}"
-        );
+        assert!(codes.is_empty(), "`{body}` should be accepted, got {codes:?}");
     }
 
     let (db, file) = make_test_db(&ALLOC_FIXTURE.replace("@BODY@", "bytes memory b = new bytes(n);"));
@@ -1821,31 +2104,14 @@ fn array_allocation_accepts_the_shapes_solc_does() {
 /// fresh `memory` array, so it does not fill a storage reference.
 #[test]
 fn array_allocation_checks_the_length_like_a_parameter() {
-    assert!(
-        run_alloc("uint[] memory a = new uint[]();")
-            .contains(&DiagnosticCode::InvalidArgumentCount)
-    );
-    assert!(
-        run_alloc("uint[] memory a = new uint[](1, 2);")
-            .contains(&DiagnosticCode::InvalidArgumentCount)
-    );
-    assert!(
-        run_alloc("uint[] memory a = new uint[](\"x\");").contains(&DiagnosticCode::TypeMismatch)
-    );
-    assert!(
-        run_alloc("uint[] memory a = new uint[](true);").contains(&DiagnosticCode::TypeMismatch)
-    );
+    assert!(run_alloc("uint[] memory a = new uint[]();").contains(&DiagnosticCode::InvalidArgumentCount));
+    assert!(run_alloc("uint[] memory a = new uint[](1, 2);").contains(&DiagnosticCode::InvalidArgumentCount));
+    assert!(run_alloc("uint[] memory a = new uint[](\"x\");").contains(&DiagnosticCode::TypeMismatch));
+    assert!(run_alloc("uint[] memory a = new uint[](true);").contains(&DiagnosticCode::TypeMismatch));
     assert!(run_alloc("uint[] storage a = new uint[](n);").contains(&DiagnosticCode::TypeMismatch));
-    assert!(
-        run_alloc("bytes memory b = new bytes();")
-            .contains(&DiagnosticCode::InvalidArgumentCount)
-    );
-    assert!(
-        run_alloc("bytes memory b = new bytes(\"x\");").contains(&DiagnosticCode::TypeMismatch)
-    );
-    assert!(
-        run_alloc("string memory s = new string(true);").contains(&DiagnosticCode::TypeMismatch)
-    );
+    assert!(run_alloc("bytes memory b = new bytes();").contains(&DiagnosticCode::InvalidArgumentCount));
+    assert!(run_alloc("bytes memory b = new bytes(\"x\");").contains(&DiagnosticCode::TypeMismatch));
+    assert!(run_alloc("string memory s = new string(true);").contains(&DiagnosticCode::TypeMismatch));
 }
 
 /// A fixed size *is* the length, so there is nothing left to pass — solc:
@@ -1854,8 +2120,7 @@ fn array_allocation_checks_the_length_like_a_parameter() {
 /// so the two modes stay distinguishable.
 #[test]
 fn allocatable_targets_have_the_right_shape() {
-    let (db, file) =
-        make_test_db(&ALLOC_FIXTURE.replace("@BODY@", "uint[5] memory a = new uint[5]();"));
+    let (db, file) = make_test_db(&ALLOC_FIXTURE.replace("@BODY@", "uint[5] memory a = new uint[5]();"));
     let inference = named_function_inference(&db, file, "h");
     assert!(
         inference.diagnostics.iter().any(|d| matches!(
@@ -1901,16 +2166,11 @@ fn bare_new_array_is_a_special_function() {
         "bare `new uint[]` should type as the allocation reference",
     );
 
-    assert!(
-        run_alloc("function (uint256) pure returns (uint256[] memory) f = new uint[];")
-            .contains(&DiagnosticCode::TypeMismatch)
-    );
+    assert!(run_alloc("function (uint256) pure returns (uint256[] memory) f = new uint[];").contains(&DiagnosticCode::TypeMismatch));
     // `new_expression` is deliberately not a `_postfix_expression` so that a `.` after
     // `new` continues the type name instead of starting a member access. The parenthesised
     // form is the one the grammar can still express, and the allocation is the same value.
-    assert!(
-        run_alloc("bytes4 s = (new uint[]).selector;").contains(&DiagnosticCode::UnresolvedMember)
-    );
+    assert!(run_alloc("bytes4 s = (new uint[]).selector;").contains(&DiagnosticCode::UnresolvedMember));
 }
 
 /// A qualified type after `new` is a *type*, not a member access on the
@@ -1939,10 +2199,7 @@ fn new_accepts_a_qualified_type() {
     assert!(
         ok.diagnostics.is_empty(),
         "`new C.S[](n)` should resolve: {:?}",
-        ok.diagnostics
-            .iter()
-            .map(SemanticDiagnostic::code)
-            .collect::<Vec<_>>(),
+        ok.diagnostics.iter().map(SemanticDiagnostic::code).collect::<Vec<_>>(),
     );
 
     let bad = named_function_inference(&db, file, "qualified_struct");
@@ -1953,9 +2210,7 @@ fn new_accepts_a_qualified_type() {
     );
     let messages = failure_messages(&bad);
     assert!(
-        messages
-            .iter()
-            .any(|message| message.contains("Identifier is not a contract")),
+        messages.iter().any(|message| message.contains("Identifier is not a contract")),
         "`new C.S()` should report the constructibility error: {messages:?}",
     );
 }
@@ -1999,10 +2254,7 @@ fn base_constructor_initializations_are_checked_in_both_positions() {
         let DefId::Contract(id) = find_contract(&db, file, name) else {
             panic!("{name} is a contract");
         };
-        let ctor = db
-            .contract_data(id)
-            .constructor
-            .expect("contract has a constructor");
+        let ctor = db.contract_data(id).constructor.expect("contract has a constructor");
         db.inference(DefId::Function(ctor))
     };
 
@@ -2015,9 +2267,7 @@ fn base_constructor_initializations_are_checked_in_both_positions() {
         )
     }));
 
-    assert!(
-        codes(&contract_inf("BadHeaderArity")).contains(&DiagnosticCode::InvalidArgumentCount)
-    );
+    assert!(codes(&contract_inf("BadHeaderArity")).contains(&DiagnosticCode::InvalidArgumentCount));
     assert!(codes(&contract_inf("BadHeaderType")).contains(&DiagnosticCode::TypeMismatch));
 
     let ok_ctor = ctor_inf("OkCtorMod");
@@ -2067,9 +2317,12 @@ fn specifier_base_constructor_args_see_the_contract_scope() {
     assert!(own.diagnostics.is_empty(), "{:?}", codes(&own));
     let inherited = contract_inf("Inherited");
     assert!(inherited.diagnostics.is_empty(), "{:?}", codes(&inherited));
-    assert!(contract_inf("Missing").diagnostics.iter().any(|d| {
-        matches!(d, SemanticDiagnostic::UnresolvedName { name, .. } if name.as_str() == "NOPE")
-    }));
+    assert!(
+        contract_inf("Missing")
+            .diagnostics
+            .iter()
+            .any(|d| { matches!(d, SemanticDiagnostic::UnresolvedName { name, .. } if name.as_str() == "NOPE") })
+    );
 }
 
 /// An unresolvable base reports `UnresolvedName` once — the specifier lowers
@@ -2151,9 +2404,7 @@ fn a_chained_call_uses_the_returned_function_type() {
     );
     let diagnostics = collect_diagnostics(&db, file);
     assert!(
-        diagnostics
-            .iter()
-            .any(|diagnostic| diagnostic.message.contains("type mismatch")),
+        diagnostics.iter().any(|diagnostic| diagnostic.message.contains("type mismatch")),
         "{diagnostics:?}"
     );
 }
@@ -2165,16 +2416,13 @@ fn a_chained_call_uses_the_returned_function_type() {
 /// declaration in the set (28 diagnostics in forge-std's `StdAssertions`).
 #[test]
 fn overloaded_events_resolve_and_select() {
-    let (db, file) = make_test_db(
-        "contract C { event e(uint a); event e(address b); function f() internal { emit e(1); emit e(address(0)); } }",
-    );
+    let (db, file) =
+        make_test_db("contract C { event e(uint a); event e(address b); function f() internal { emit e(1); emit e(address(0)); } }");
     let diagnostics = collect_diagnostics(&db, file);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
 
     // Selection still discriminates, and a failed selection says so once.
-    let (db, file) = make_test_db(
-        "contract C { event e(uint a); event e(address b); function f() internal { emit e(true); } }",
-    );
+    let (db, file) = make_test_db("contract C { event e(uint a); event e(address b); function f() internal { emit e(true); } }");
     let diagnostics = collect_diagnostics(&db, file);
     assert_eq!(
         diagnostics
@@ -2185,9 +2433,7 @@ fn overloaded_events_resolve_and_select() {
         "{diagnostics:?}"
     );
     assert!(
-        !diagnostics
-            .iter()
-            .any(|diagnostic| diagnostic.message.contains("not callable")),
+        !diagnostics.iter().any(|diagnostic| diagnostic.message.contains("not callable")),
         "the failed selection must not cascade into a second diagnostic: {diagnostics:?}"
     );
 }
@@ -2196,9 +2442,7 @@ fn overloaded_events_resolve_and_select() {
 /// any second error of the same name in a scope, whatever its parameters.
 #[test]
 fn errors_do_not_overload() {
-    let (db, file) = make_test_db(
-        "contract C { error e(uint a); function f() internal { revert e(1); } }",
-    );
+    let (db, file) = make_test_db("contract C { error e(uint a); function f() internal { revert e(1); } }");
     let diagnostics = collect_diagnostics(&db, file);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
 
@@ -2209,16 +2453,11 @@ fn errors_do_not_overload() {
         let (db, file) = make_test_db(source);
         let diagnostics = collect_diagnostics(&db, file);
         assert_eq!(diagnostics.len(), 1, "{source}: {diagnostics:?}");
-        assert!(
-            diagnostics[0].message.contains("already exists"),
-            "{source}: {diagnostics:?}"
-        );
+        assert!(diagnostics[0].message.contains("already exists"), "{source}: {diagnostics:?}");
     }
 
     // A wrong argument is one type mismatch, not a cascade.
-    let (db, file) = make_test_db(
-        "contract C { error e(uint a); function f() internal { revert e(true); } }",
-    );
+    let (db, file) = make_test_db("contract C { error e(uint a); function f() internal { revert e(true); } }");
     let diagnostics = collect_diagnostics(&db, file);
     assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
 }
@@ -2283,12 +2522,7 @@ fn two_function_values_with_one_signature_share_a_type() {
 /// its arguments, and the bare `revert;` the grammar keeps parseable for this layer to reject.
 #[test]
 fn revert_forms_are_checked() {
-    for body in [
-        "revert();",
-        "revert(\"message\");",
-        "revert(m);",
-        "revert E(1);",
-    ] {
+    for body in ["revert();", "revert(\"message\");", "revert(m);", "revert E(1);"] {
         let src = format!(
             r#"
             contract C {{

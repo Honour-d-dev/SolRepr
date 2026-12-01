@@ -16,7 +16,6 @@ use crate::ir::def_map::DefId;
 use crate::paths::NormalizedPath;
 use crate::salsa::root_db::RootDb;
 use crate::salsa::{Db, HirDb};
-use crate::utilities::byte_to_position;
 use crate::workspace::{LoadedFile, Package as WsPackage, PackageId, RootWithFiles, WorkspaceWithFiles};
 
 fn root() -> Utf8PathBuf {
@@ -291,7 +290,7 @@ fn keywords_builtins_and_paths_are_not_renameable() {
                 text_document: TextDocumentIdentifier {
                     uri: main.path(&db).to_url(),
                 },
-                position: byte_to_position(&db.rope(main), path.start as usize),
+                position: db.position_of(main, path.start as usize),
             })
             .unwrap(),
         },
@@ -305,7 +304,7 @@ fn prepare_rename_returns_the_identifier_range_and_its_spelling() {
     let (db, file) = make_test_db("contract Widget {}");
     let widget = find_contract(&db, file, "Widget");
     let range = def_name_range(&db, file, widget).expect("a contract has a name");
-    let position = byte_to_position(&db.rope(file), range.start as usize);
+    let position = db.position_of(file, range.start as usize);
 
     let response = prepare_rename(
         &db,
@@ -336,7 +335,7 @@ fn prepare_rename_is_null_where_nothing_is_renameable() {
     let source = "contract C { function f() external { msg.sender; } }";
     let (db, file) = make_test_db(source);
     let offset = source.find("msg").expect("the fixture reads msg");
-    let position = byte_to_position(&db.rope(file), offset);
+    let position = db.position_of(file, offset);
 
     let response = prepare_rename(
         &db,
@@ -578,7 +577,7 @@ fn a_dependency_root_is_never_edited() {
     let dep = find_contract(&db, dep_file, "Dep");
     let range = def_name_range(&db, dep_file, dep).expect("the contract has a name");
 
-    let position = byte_to_position(&db.rope(dep_file), range.start as usize);
+    let position = db.position_of(dep_file, range.start as usize);
     assert!(
         rename_target(&db, dep_file.path(&db), position).is_none(),
         "a dependency root is never edited"
@@ -611,7 +610,7 @@ fn rename_returns_edits_for_every_spelling() {
         .next()
         .expect("the fixture declares a state variable");
     let range = def_name_range(&db, file, var).expect("the variable has a name");
-    let position = byte_to_position(&db.rope(file), range.start as usize);
+    let position = db.position_of(file, range.start as usize);
 
     let response = rename(&db, rename_request(&db, file, position, "total")).unwrap();
     let result = response.result.expect("rename answers");
@@ -636,7 +635,7 @@ fn rename_rejects_a_keyword() {
         .next()
         .expect("the fixture declares a state variable");
     let range = def_name_range(&db, file, var).expect("the variable has a name");
-    let position = byte_to_position(&db.rope(file), range.start as usize);
+    let position = db.position_of(file, range.start as usize);
 
     let response = rename(&db, rename_request(&db, file, position, "function")).unwrap();
     let error = response.error.expect("a keyword is rejected");
@@ -652,7 +651,7 @@ fn a_tied_call_site_does_not_block_a_rename() {
         _ => false,
     });
     let range = def_name_range(&db, file, overloads[0]).expect("an overload has a name");
-    let position = byte_to_position(&db.rope(file), range.start as usize);
+    let position = db.position_of(file, range.start as usize);
 
     let response = rename(&db, rename_request(&db, file, position, "h")).unwrap();
     assert!(response.error.is_none(), "the tied call is skipped, not fatal");
@@ -665,6 +664,60 @@ fn a_tied_call_site_does_not_block_a_rename() {
         .and_then(|edits| edits.as_array())
         .expect("edits");
     assert_eq!(edits.len(), 1, "only the declaration: {edits:?}");
+}
+
+/// A parameter's keys are written at call sites, so they live in the files that
+/// can call the declaration — outside the owner's own store.
+#[test]
+fn a_parameter_renames_its_named_argument_key_in_an_importing_file() {
+    let db = db_with(&[
+        (
+            "C.sol",
+            "contract C { function f(uint256 x) internal returns (uint256) { return x; } }",
+        ),
+        (
+            "Main.sol",
+            "import \"./C.sol\";\ncontract D is C { function g() external { f({x: 1}); } }",
+        ),
+    ]);
+    let c_file = db.file(path("C.sol")).unwrap();
+    let main = db.file(path("Main.sol")).unwrap();
+    let f = find_function(&db, c_file, "f");
+    let DefId::Function(f_id) = f else { unreachable!() };
+    let decl = db
+        .body_source_map(BodyOwnerId::Function(f_id))
+        .range_to_semantic
+        .iter()
+        .find_map(|(range, id)| matches!(id, SemanticId::Local(_)).then_some(*range))
+        .expect("f declares a parameter");
+
+    let g = find_function(&db, main, "g");
+    let DefId::Function(g_id) = g else { unreachable!() };
+    let key = db
+        .body_source_map(BodyOwnerId::Function(g_id))
+        .range_to_semantic
+        .iter()
+        .find_map(|(range, _)| (&db.text(main)[range.start as usize..range.end as usize] == "x").then_some(*range))
+        .expect("g keys the named argument");
+
+    let position = db.position_of(c_file, decl.start as usize);
+    let response = rename(&db, rename_request(&db, c_file, position, "y")).unwrap();
+    let result = response.result.expect("rename answers");
+    let changes = result["changes"].as_object().expect("changes");
+
+    let edits = changes
+        .get(&main.path(&db).to_url().to_string())
+        .and_then(|edits| edits.as_array())
+        .unwrap_or_else(|| panic!("the key in Main.sol is edited: {result}"));
+    assert_eq!(
+        serde_json::to_value(edits.clone()).unwrap(),
+        serde_json::to_value(vec![lsp_types::TextEdit {
+            range: crate::capabilities::lsp_range(&db, main, key),
+            new_text: "y".to_string(),
+        }])
+        .unwrap(),
+        "the key, and nothing else in Main.sol: {result}"
+    );
 }
 
 /// The alias's semantic entry, found by spelling.
@@ -804,7 +857,7 @@ fn a_dependency_declaration_is_not_renamed_from_the_workspace() {
 
     // The edit would change the specifier and the uses but not the declaration,
     // which lives in a regenerated root.
-    let position = byte_to_position(&db.rope(main), specifier.start as usize);
+    let position = db.position_of(main, specifier.start as usize);
     assert!(
         rename_target(&db, main.path(&db), position).is_none(),
         "a dependency declaration must not be renamed from the workspace"

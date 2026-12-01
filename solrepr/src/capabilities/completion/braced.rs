@@ -1,9 +1,11 @@
 use crate::ast::kinds::{FieldKind, NodeKind};
 use crate::ast::{AstNode, NodeRange, StructId};
+use crate::hir::body_map::LocalId;
+use crate::hir::builtins::{BuiltinField, EXTERNAL_CALL_OPTIONS};
 use crate::hir::exprs::Name;
 use crate::hir::resolution::{Callable, Resolution};
 use crate::hir::syntax_store::callee_at;
-use crate::hir::types::{EXTERNAL_CALL_OPTIONS, TyKind, option_type};
+use crate::hir::types::TyKind;
 use crate::ir::def_map::{DefId, TypeDefId};
 use crate::salsa::{Db, HirDb};
 use lsp_types::{CompletionItem as LspCompletionItem, CompletionItemKind, CompletionItemLabelDetails, InsertTextFormat};
@@ -238,9 +240,9 @@ pub(crate) fn complete_braced_group(
             let Some(options) = callables.iter().find_map(Callable::options) else {
                 return Vec::new();
             };
-            (option_keys(options), CompletionItemKind::PROPERTY)
+            (option_keys(db, options), CompletionItemKind::PROPERTY)
         }
-        (GroupKind::CallOptions, CalleeKind::ExternalFnPtr) => (option_keys(EXTERNAL_CALL_OPTIONS), CompletionItemKind::PROPERTY),
+        (GroupKind::CallOptions, CalleeKind::ExternalFnPtr) => (option_keys(db, EXTERNAL_CALL_OPTIONS), CompletionItemKind::PROPERTY),
         (GroupKind::NamedArgs, CalleeKind::ExternalFnPtr) | (GroupKind::CallOptions, CalleeKind::Struct(_)) => return Vec::new(),
     };
     key_items(keys, existing, item_kind, insert_separator)
@@ -252,15 +254,13 @@ struct Key {
     optional: bool,
 }
 
-fn option_keys(options: &[&str]) -> Vec<Key> {
+fn option_keys(db: &Db, options: &[BuiltinField]) -> Vec<Key> {
     options
         .iter()
-        .filter_map(|name| {
-            option_type(name).map(|ty| Key {
-                name: Name::from(*name),
-                ty: ty.to_string(),
-                optional: false,
-            })
+        .map(|field| Key {
+            name: Name::from(field.name()),
+            ty: field.ty(db).ty().display(db),
+            optional: false,
         })
         .collect()
 }
@@ -268,15 +268,18 @@ fn option_keys(options: &[&str]) -> Vec<Key> {
 /// The union of an overload set's parameter names, keeping the first type seen
 /// for each name. A name is optional when some surviving overload does not take it.
 fn callable_keys(db: &Db, callables: &[Callable], existing: &FxHashSet<Name>) -> Vec<Key> {
-    let declared: Vec<Box<[(Name, String)]>> = callables
+    // A callable with an unnamed parameter contributes nothing: the group cannot
+    // be written for it at all. Neither does a keyless overload — it cannot make
+    // every key optional, and a group of keys can never reach it.
+    let declared: Vec<Box<[(LocalId, Name, String)]>> = callables
         .iter()
         .filter_map(|c| c.named_parameters(db))
-        .filter(|params| params.iter().any(|(name, _)| !name.is_empty()))
+        .filter(|params| !params.is_empty())
         .collect();
-    let remaining: Vec<&[(Name, String)]> = declared
+    let remaining: Vec<&[(LocalId, Name, String)]> = declared
         .iter()
         .map(Box::as_ref)
-        .filter(|params| existing.iter().all(|written| params.iter().any(|(name, _)| name == written)))
+        .filter(|params| existing.iter().all(|written| params.iter().any(|(_, name, _)| name == written)))
         .collect();
     let remaining = if remaining.is_empty() {
         declared.iter().map(Box::as_ref).collect::<Vec<_>>()
@@ -285,9 +288,9 @@ fn callable_keys(db: &Db, callables: &[Callable], existing: &FxHashSet<Name>) ->
     };
     let mut keys: Vec<Key> = Vec::new();
     for params in &remaining {
-        for (name, ty) in params.iter() {
-            if !name.is_empty() && !keys.iter().any(|key| key.name == *name) {
-                let optional = remaining.iter().any(|other| !other.iter().any(|(n, _)| n == name));
+        for (_, name, ty) in params.iter() {
+            if !keys.iter().any(|key| key.name == *name) {
+                let optional = remaining.iter().any(|other| !other.iter().any(|(_, n, _)| n == name));
                 keys.push(Key {
                     name: name.clone(),
                     ty: ty.clone(),

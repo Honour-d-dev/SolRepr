@@ -9,7 +9,7 @@ use triomphe::Arc;
 use super::db::{File, FileId, Packages, RootSet, SourceRoot, SourceRootId};
 use super::root_db::RootDb;
 use crate::paths::NormalizedPath;
-use crate::utilities::{resolve_import, to_rope_idx};
+use crate::utilities::resolve_import;
 use crate::workspace::diff::WorkspaceDiff;
 use crate::workspace::{Root, Workspace, loader::FileContent};
 
@@ -254,10 +254,11 @@ impl Files {
         }
 
         let mut rope = file.text(db);
+        let encoding = db.encoding();
         for change in changes {
             if let Some(range) = change.range {
-                let start = to_rope_idx(&rope, range.start);
-                let end = to_rope_idx(&rope, range.end);
+                let start = encoding.char_index(&rope, range.start);
+                let end = encoding.char_index(&rope, range.end);
                 rope.remove(start..end);
                 rope.insert(start, &change.text);
             } else {

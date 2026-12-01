@@ -115,10 +115,17 @@ impl LiveDocs {
             .or_else(|| self.evicted.get(file).copied())
     }
 
+    /// Whether a worker's result still describes the live document: the file is
+    /// still diagnosed, and no edit has landed since the result was computed.
+    /// A diagnostics pass answers the edit that queued it, so by the time the
+    /// loop sees the result it can be a version behind — publishing it would put
+    /// the previous edit's errors back on screen.
+    pub(crate) fn is_current(&self, file: &File, version: i32) -> bool {
+        self.is_live(file) && self.version(file) == Some(version)
+    }
+
     fn insert(&mut self, file: File, version: i32) -> Option<File> {
-        let evicted = (self.len() >= self.capacity)
-            .then(|| self.pop_lru())
-            .flatten();
+        let evicted = (self.len() >= self.capacity).then(|| self.pop_lru()).flatten();
         let node_id = self.alloc_node(file, version);
         self.attach_front(node_id);
         self.map.insert(file, node_id);
@@ -321,5 +328,28 @@ mod tests {
         assert!(files.is_open(&file_b));
         assert!(!files.is_live(&file_b));
         assert_eq!(files.version(&file_b), Some(2));
+    }
+
+    /// A diagnostics pass answers the edit that queued it, so its result can be a
+    /// version behind by the time the loop handles it. Publishing it would put
+    /// the previous edit's errors back on screen.
+    #[test]
+    fn a_result_is_current_only_while_its_version_is() {
+        let db = Db::default();
+        let file_a = file(&db, "a.sol");
+        let mut files = LiveDocs::new();
+
+        assert!(!files.is_current(&file_a, 1), "a document that was never opened");
+
+        files.touch(file_a, 2);
+        assert!(files.is_current(&file_a, 2));
+        assert!(!files.is_current(&file_a, 1), "an edit landed after the pass started");
+
+        files.touch(file_a, 3);
+        assert!(files.is_current(&file_a, 3));
+        assert!(!files.is_current(&file_a, 2), "the newer edit owns the screen");
+
+        files.close(&file_a);
+        assert!(!files.is_current(&file_a, 3), "a closed document has no current result");
     }
 }

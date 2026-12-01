@@ -2,13 +2,14 @@ use num_bigint::{BigInt, Sign};
 use std::borrow::Cow;
 
 use crate::ast::{EnumId, StructId};
-use crate::hir::builtins::{BuiltinFn, ParamSchema};
+use crate::hir::body_map::LocalId;
+use crate::hir::builtins::{BuiltinField, BuiltinFn, ParamSchema};
 use crate::hir::diagnostics::SemanticDiagnostic;
-use crate::hir::exprs::{Expr, ExprId, Name, NamedValues};
+use crate::hir::exprs::{Expr, ExprId, Name, NamedArg, NamedValues};
 use crate::hir::item_data::SemanticId;
-use crate::hir::resolution::{Callable, CallableOrigin, Resolution};
+use crate::hir::resolution::{Callable, CallableOrigin, Field, Local, Resolution};
 use crate::hir::syntax_store::SyntaxStore;
-use crate::hir::types::{CallKind, Callee, Fn, Location, Mutability, Primitive, Ty, TyKind, Type, ViaTypeKind, Visibility, option_type};
+use crate::hir::types::{CallKind, Callee, Fn, Location, Mutability, Primitive, Ty, TyKind, Type, ViaTypeKind, Visibility};
 use crate::ir::def_map::{CallableDefId, DefId, TypeDefId};
 use crate::salsa::HirDb;
 
@@ -317,11 +318,22 @@ impl<'db, 'store> Inferer<'db, 'store> {
             _ => "function",
         };
 
-        for (name, value) in options.iter() {
-            let expected = match option_type(name) {
+        for arg in options.iter() {
+            let name = self.input.store.key_name(arg.key).clone();
+            let value = arg.value;
+
+            let expected = match BuiltinField::from_option(&name) {
                 None => self.fail(SemanticId::Expr(expr), format!("unknown call option: `{name}`"), None),
-                Some(primitive) if callee_options.contains(&name.as_str()) => Some(Ty::primitive(self.db, primitive)),
-                Some(_) if name == "salt" => self.fail(SemanticId::Expr(expr), "call option: `salt` can only be used with `new`", None),
+                Some(field) if callee_options.contains(&field) => {
+                    let ty = field.ty(self.db).ty();
+                    self.tables
+                        .set_expr_resolution(arg.key, Resolution::Field(Field::new_builtin(field)));
+                    self.tables.set_expr_ty(arg.key, ty);
+                    Some(ty)
+                }
+                Some(_) if name.as_str() == "salt" => {
+                    self.fail(SemanticId::Expr(expr), "call option: `salt` can only be used with `new`", None)
+                }
                 Some(_) => self.fail(
                     SemanticId::Expr(expr),
                     format!("call option: `{name}` cannot be used with `{host}`"),
@@ -329,13 +341,13 @@ impl<'db, 'store> Inferer<'db, 'store> {
                 ),
             };
 
-            let actual = self.check_rvalue(*value);
+            let actual = self.check_rvalue(value);
             let Some(expected) = expected else { continue };
             if !actual.is_invalid(self.db) && actual.implicitly_converts_to(expected, self.db).is_none() {
                 self.report(
                     SemanticDiagnostic::TypeMismatch {
                         def: self.def,
-                        expr: *value,
+                        expr: value,
                         expected,
                         actual,
                     },
@@ -350,7 +362,7 @@ impl<'db, 'store> Inferer<'db, 'store> {
     /// The braced group a call's arguments are, if they are one. The grammar
     /// allows the braced form only as the whole argument list, so it is the
     /// call's single argument when present.
-    pub(super) fn named_group(&self, args: &[ExprId]) -> Option<Box<[(Name, ExprId)]>> {
+    pub(super) fn named_group(&self, args: &[ExprId]) -> Option<NamedValues> {
         match args {
             [arg] => match &self.input.store.exprs[*arg] {
                 Expr::NamedArgs(named) => Some(named.clone()),
@@ -448,8 +460,8 @@ impl<'db, 'store> Inferer<'db, 'store> {
     }
 
     /// Checks for a duplicate named argument before values are inferred.
-    pub(super) fn check_duplicate_named(&mut self, call: ExprId, named: &[(Name, ExprId)]) -> Option<Ty> {
-        let name = duplicate_name(named)?;
+    pub(super) fn check_duplicate_named(&mut self, call: ExprId, named: &[NamedArg]) -> Option<Ty> {
+        let name = duplicate_name(self.input.store, named)?;
         Some(self.report(
             SemanticDiagnostic::DuplicateNamedArgument {
                 def: self.def,
@@ -461,24 +473,22 @@ impl<'db, 'store> Inferer<'db, 'store> {
     }
 
     /// A call written with named arguments — `f({a: 1, b: 2})`.
-    pub(super) fn check_named_call(&mut self, call: ExprId, callee: ExprId, named: &[(Name, ExprId)], arg_types: &[Ty]) -> Ty {
-        let mut names = Vec::with_capacity(named.len());
+    pub(super) fn check_named_call(&mut self, call: ExprId, callee: ExprId, named: &[NamedArg], arg_types: &[Ty]) -> Ty {
         let mut values = Vec::with_capacity(named.len());
-        for (name, value) in named.iter() {
-            names.push(name.clone());
-            values.push(*value);
+        for arg in named.iter() {
+            values.push(arg.value);
         }
 
         match self.tables.expr_resolution(callee).cloned() {
             Some(Resolution::Type(ty)) => {
                 self.tables.set_expr_resolution(call, Resolution::Type(ty));
                 match ty.peel_loc(self.db).kind(self.db) {
-                    TyKind::Invalid => self.unknown_named_argument(call, named.first().map(|(name, _)| name)),
+                    TyKind::Invalid => self.unknown_named_argument(call, named),
                     TyKind::TypeDef(TypeDefId::Contract(id)) if self.in_modifier() => {
                         let callable = Callable::new_constructor(id);
                         self.resolve_named_call(call, &callable, named, arg_types)
                     }
-                    TyKind::TypeDef(TypeDefId::Struct(id)) => self.check_struct_construction(call, id, &values, arg_types, Some(&names)),
+                    TyKind::TypeDef(TypeDefId::Struct(id)) => self.check_struct_construction(call, id, &values, arg_types, Some(named)),
                     // A cast has no parameters to name.
                     _ => self.fail(
                         SemanticId::Expr(call),
@@ -489,15 +499,27 @@ impl<'db, 'store> Inferer<'db, 'store> {
             }
             Some(Resolution::Callable(callable)) => self.resolve_named_call(call, &callable, named, arg_types),
             Some(Resolution::Callables(callables)) => self.resolve_named_callables(call, &callables, named, arg_types),
-            _ => self.unknown_named_argument(call, named.first().map(|(name, _)| name)),
+            _ => self.unknown_named_argument(call, named),
         }
     }
 
-    fn parameter_names(&self, callable: &Callable) -> Option<Box<[Name]>> {
-        Some(callable.named_parameters(self.db)?.iter().map(|(name, _)| name.clone()).collect())
+    /// A key is not a name in scope: its identity is the parameter the call
+    /// bound it to, so the binding is recorded here rather than by the resolver.
+    fn bind_named_keys(&mut self, callable: &Callable, params: &[(LocalId, Name, String)], named: &[NamedArg]) {
+        let (Some(owner), Ok(sig)) = (callable.def(), self.try_callable_sig(callable)) else {
+            return;
+        };
+        for ((local, param_name, _), param_ty) in params.iter().zip(sig.params.iter().skip(callable.bound() as usize)) {
+            let Some(arg) = named.iter().find(|arg| self.input.store.key_name(arg.key) == param_name) else {
+                continue;
+            };
+            self.tables
+                .set_expr_resolution(arg.key, Resolution::Local(Local::new(owner, *local)));
+            self.tables.set_expr_ty(arg.key, param_ty.ty());
+        }
     }
 
-    fn resolve_named_call(&mut self, call: ExprId, callable: &Callable, named: &[(Name, ExprId)], arg_types: &[Ty]) -> Ty {
+    fn resolve_named_call(&mut self, call: ExprId, callable: &Callable, named: &[NamedArg], arg_types: &[Ty]) -> Ty {
         // A variadic builtin has no fixed parameter list to name.
         if matches!(callable.schema(), ParamSchema::TypedTail | ParamSchema::AnyTail) {
             return self.fail(
@@ -506,36 +528,46 @@ impl<'db, 'store> Inferer<'db, 'store> {
                 Ty::invalid(self.db),
             );
         }
-        let Some(names) = self.parameter_names(callable) else {
-            return self.unknown_named_argument(call, named.first().map(|(name, _)| name));
+        // Not "the keys are wrong": no key can exist for a parameter with no
+        // name, so the group is refused as a whole.
+        let Some(params) = callable.named_parameters(self.db) else {
+            return self.fail(
+                SemanticId::Expr(call),
+                "named arguments cannot be used here: the declaration has no parameter names",
+                Ty::invalid(self.db),
+            );
         };
 
-        if named.len() != names.len() {
+        if named.len() != params.len() {
             return self.report(
                 SemanticDiagnostic::InvalidArgumentCount {
                     def: self.def,
                     call,
-                    expected: names.len(),
+                    expected: params.len(),
                     actual: named.len(),
                 },
                 Ty::invalid(self.db),
             );
         }
-        if let Some((name, _)) = named.iter().find(|(name, _)| !names.contains(name)) {
+        if let Some(arg) = named
+            .iter()
+            .find(|arg| !params.iter().any(|(_, name, _)| name == self.input.store.key_name(arg.key)))
+        {
             return self.report(
                 SemanticDiagnostic::UnknownNamedArgument {
                     def: self.def,
                     call,
-                    name: name.clone(),
+                    name: self.input.store.key_name(arg.key).clone(),
                 },
                 Ty::invalid(self.db),
             );
         }
-        let (args, types) = order_named(&names, named, arg_types).expect("every name matched and the counts agree");
+        self.bind_named_keys(callable, &params, named);
+        let (args, types) = order_named(self.input.store, &params, named, arg_types).expect("every name matched and the counts agree");
         self.resolve_callable(call, *callable, &args, &types)
     }
 
-    fn resolve_named_callables(&mut self, call: ExprId, callables: &[Callable], named: &[(Name, ExprId)], arg_types: &[Ty]) -> Ty {
+    fn resolve_named_callables(&mut self, call: ExprId, callables: &[Callable], named: &[NamedArg], arg_types: &[Ty]) -> Ty {
         self.tables
             .set_expr_resolution(call, Resolution::Callables(callables.iter().cloned().collect()));
         let matching = callables
@@ -555,20 +587,26 @@ impl<'db, 'store> Inferer<'db, 'store> {
             );
         }
         self.resolve_overload_candidates(call, callables, &matching, |this, callable| {
-            let names = this.parameter_names(callable)?;
-            let (_, types) = order_named(&names, named, arg_types)?;
+            let params = callable.named_parameters(this.db)?;
+            let (_, types) = order_named(this.input.store, &params, named, arg_types)?;
             Some(Cow::Owned(types))
         })
     }
 
     /// Whether a named call's names are exactly this declaration's parameters.
-    fn names_match(&self, callable: &Callable, named: &[(Name, ExprId)]) -> bool {
-        self.parameter_names(callable)
-            .is_some_and(|names| named.len() == names.len() && named.iter().all(|(name, _)| names.contains(name)))
+    fn names_match(&self, callable: &Callable, named: &[NamedArg]) -> bool {
+        callable.named_parameters(self.db).is_some_and(|params| {
+            named.len() == params.len()
+                && named
+                    .iter()
+                    .all(|arg| params.iter().any(|(_, name, _)| name == self.input.store.key_name(arg.key)))
+        })
     }
 
-    fn unknown_named_argument(&mut self, call: ExprId, name: Option<&Name>) -> Ty {
-        let name = name.map_or(String::new(), Name::to_string);
+    fn unknown_named_argument(&mut self, call: ExprId, named: &[NamedArg]) -> Ty {
+        let name = named
+            .first()
+            .map_or_else(String::new, |arg| self.input.store.key_name(arg.key).to_string());
         self.fail(
             SemanticId::Expr(call),
             format!("named argument `{name}` does not match function declaration"),
@@ -576,14 +614,22 @@ impl<'db, 'store> Inferer<'db, 'store> {
         )
     }
 
-    fn check_struct_construction(&mut self, call: ExprId, id: StructId, args: &[ExprId], arg_types: &[Ty], names: Option<&[Name]>) -> Ty {
+    fn check_struct_construction(
+        &mut self,
+        call: ExprId,
+        id: StructId,
+        args: &[ExprId],
+        arg_types: &[Ty],
+        named: Option<&[NamedArg]>,
+    ) -> Ty {
         let data = self.db.struct_data(id);
         let inference = self.db.inference(DefId::Struct(id));
         let fields = data
             .fields
             .iter()
-            .map(|(field_id, field)| (field.name.clone(), inference.field_ty(field_id).ty()))
+            .map(|(field_id, field)| (field_id, field.name.clone(), inference.field_ty(field_id).ty()))
             .collect::<Vec<_>>();
+        let key_names: Option<Vec<Name>> = named.map(|named| named.iter().map(|arg| self.input.store.key_name(arg.key).clone()).collect());
 
         if args.len() != fields.len() {
             return self.report(
@@ -596,8 +642,8 @@ impl<'db, 'store> Inferer<'db, 'store> {
                 Ty::invalid(self.db),
             );
         }
-        if let Some(names) = names
-            && let Some(name) = names.iter().find(|name| !fields.iter().any(|(field, _)| field == *name))
+        if let Some(key_names) = key_names.as_deref()
+            && let Some(name) = key_names.iter().find(|name| !fields.iter().any(|(_, field, _)| field == *name))
         {
             return self.report(
                 SemanticDiagnostic::UnknownNamedArgument {
@@ -609,9 +655,9 @@ impl<'db, 'store> Inferer<'db, 'store> {
             );
         }
 
-        for (index, (field_name, field_ty)) in fields.iter().enumerate() {
-            let position = match names {
-                Some(names) => names
+        for (index, (_, field_name, field_ty)) in fields.iter().enumerate() {
+            let position = match key_names.as_deref() {
+                Some(key_names) => key_names
                     .iter()
                     .position(|name| name == field_name)
                     .expect("every name was checked against the fields"),
@@ -628,6 +674,19 @@ impl<'db, 'store> Inferer<'db, 'store> {
                     },
                     Ty::invalid(self.db),
                 );
+            }
+        }
+
+        // A named field's key denotes the field, so rename follows it.
+        if let (Some(named), Some(key_names)) = (named, key_names.as_deref()) {
+            for (field_id, field_name, field_ty) in fields.iter() {
+                let Some(position) = key_names.iter().position(|name| name == field_name) else {
+                    continue;
+                };
+                let key = named[position].key;
+                self.tables
+                    .set_expr_resolution(key, Resolution::Field(Field::new_struct(DefId::Struct(id), *field_id)));
+                self.tables.set_expr_ty(key, *field_ty);
             }
         }
 
@@ -714,7 +773,7 @@ impl<'db, 'store> Inferer<'db, 'store> {
                 );
             }
             if external
-                && options.iter().any(|(name, _)| name.as_str() == "value")
+                && options.iter().any(|arg| self.input.store.key_name(arg.key).as_str() == "value")
                 // A builtin's option set already decided `value` at the
                 // options node — `call` is the only member that admits it.
                 && callable.builtin().is_none()
@@ -881,7 +940,7 @@ impl<'db, 'store> Inferer<'db, 'store> {
                 self.require_effect(call, fnty.mutability, None);
                 if fnty.mutability != Mutability::Payable
                     && let Some((options_expr, options)) = self.call_options(call)
-                    && options.iter().any(|(name, _)| name.as_str() == "value")
+                    && options.iter().any(|arg| self.input.store.key_name(arg.key).as_str() == "value")
                 {
                     return self.fail(
                         SemanticId::Expr(options_expr),
@@ -1196,24 +1255,29 @@ fn enum_literal_is_in_range(db: &dyn HirDb, store: &SyntaxStore, arg: ExprId, id
 // ── Named arguments ──────────────────────────────────────────────────────
 
 /// The first name given twice, if any.
-fn duplicate_name(named: &[(Name, ExprId)]) -> Option<&Name> {
+fn duplicate_name<'s>(store: &'s SyntaxStore, named: &[NamedArg]) -> Option<&'s Name> {
     (0..named.len())
         .find(|&index| {
-            let name = &named[index].0;
-            named[..index].iter().any(|(seen, _)| seen == name)
+            let name = store.key_name(named[index].key);
+            named[..index].iter().any(|seen| store.key_name(seen.key) == name)
         })
-        .map(|index| &named[index].0)
+        .map(|index| store.key_name(named[index].key))
 }
 
-fn order_named(names: &[Name], named: &[(Name, ExprId)], arg_types: &[Ty]) -> Option<(Vec<ExprId>, Vec<Ty>)> {
-    let ordered = names
+fn order_named(
+    store: &SyntaxStore,
+    params: &[(LocalId, Name, String)],
+    named: &[NamedArg],
+    arg_types: &[Ty],
+) -> Option<(Vec<ExprId>, Vec<Ty>)> {
+    let ordered = params
         .iter()
-        .map(|param| {
+        .map(|(_, param, _)| {
             named
                 .iter()
                 .zip(arg_types)
-                .find(|((name, _), _)| name == param)
-                .map(|((_, value), ty)| (*value, *ty))
+                .find(|(arg, _)| store.key_name(arg.key) == param)
+                .map(|(arg, ty)| (arg.value, *ty))
         })
         .collect::<Option<Vec<_>>>()?;
     Some(ordered.into_iter().unzip())

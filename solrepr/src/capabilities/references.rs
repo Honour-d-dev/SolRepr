@@ -64,7 +64,7 @@ pub(crate) fn locate(db: &Db, path: &NormalizedPath, position: Position) -> Opti
 /// Every spelling in scope that denotes `target`.
 pub(crate) fn occurrences(db: &Db, target: &Target, origin: File) -> Hits {
     let mut hits = Hits::default();
-    if target.identity.is_local() {
+    if target.identity.is_local(db) {
         scan_def(db, target.identity.def(), target, &mut hits);
     } else if target.is_alias(db) {
         scan_file(db, origin, target, &mut hits);

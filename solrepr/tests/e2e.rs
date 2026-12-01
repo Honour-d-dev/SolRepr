@@ -755,6 +755,48 @@ fn did_change_publishes_diagnostics_and_close_clears_them() {
     assert!(cleared.diagnostics.is_empty(), "closing must clear the published set: {cleared:#?}");
 }
 
+/// The client picks the unit its offsets count in, and the server has to answer
+/// in the same one. `😀` is four bytes but two utf-16 units, so a utf-8 client
+/// and a utf-16 server disagree on every column after it — in both directions,
+/// which is what this asserts: the answer names the encoding, a position read in
+/// that unit resolves, and the range reported back is in the same unit.
+#[test]
+fn a_utf8_client_reads_and_writes_byte_columns() {
+    let tree = TempTree::new("utf8_encoding");
+    // One line, so a byte offset in the source is also its column.
+    let source = "contract C { function f() external { string memory s = \"😀\"; uint ww = 1; ww; } }";
+    tree.write("src/U.sol", source);
+
+    let mut server = Server::start_at_with(
+        tree.root.clone(),
+        json!({ "general": { "positionEncodings": ["utf-8", "utf-16"] } }),
+    );
+    assert_eq!(
+        server.initialize_result["capabilities"]["positionEncoding"],
+        json!("utf-8"),
+        "the server answers in the client's first supported encoding: {:#?}",
+        server.initialize_result
+    );
+
+    let uri = Url::from_file_path(tree.root.join("src/U.sol")).expect("document uri");
+    server.open_with(&uri, source);
+
+    let declaration = source.find("ww").expect("the fixture declares ww") as u32;
+    let use_site = source.rfind("ww").expect("the fixture uses ww") as u32;
+    assert_ne!(declaration, use_site);
+
+    // A byte column: two past where a utf-16 server would look.
+    let definition = server.request(
+        "textDocument/definition",
+        json!({ "textDocument": { "uri": uri }, "position": { "line": 0, "character": use_site } }),
+    );
+    assert_eq!(
+        definition["range"]["start"],
+        json!({ "line": 0, "character": declaration }),
+        "the declaration, addressed and reported in bytes: {definition:#?}"
+    );
+}
+
 /// `shutdown` answers and `exit` ends the loop, so the server thread joins.
 #[test]
 fn shutdown_answers_and_exit_terminates() {

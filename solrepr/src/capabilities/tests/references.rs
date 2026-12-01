@@ -13,7 +13,6 @@ use crate::ir::def_map::DefId;
 use crate::paths::NormalizedPath;
 use crate::salsa::root_db::RootDb;
 use crate::salsa::{Db, File, HirDb};
-use crate::utilities::byte_to_position;
 use crate::workspace::{LoadedFile, Package as WsPackage, PackageId, RootWithFiles, WorkspaceWithFiles};
 
 fn root() -> Utf8PathBuf {
@@ -145,7 +144,7 @@ fn references_can_omit_the_declaration() {
         .next()
         .expect("A declares a state variable");
     let range = def_name_range(&db, a, var).expect("the variable has a name");
-    let position = byte_to_position(&db.rope(a), range.start as usize);
+    let position = db.position_of(a, range.start as usize);
 
     let with_declaration = references(&db, references_request(&db, a, position, true)).unwrap();
     let locations = with_declaration.result.unwrap();

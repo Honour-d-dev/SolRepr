@@ -10,11 +10,21 @@ use crate::salsa::HirDb;
 
 pub type Name = SmolStr;
 pub type ExprId = Idx<Expr>;
-pub type NamedValues = Box<[(Name, ExprId)]>;
+
+/// One named argument: the key node and the value expression.
+#[derive(Clone, PartialEq, Eq)]
+pub struct NamedArg {
+    pub key: ExprId,
+    pub value: ExprId,
+}
+
+pub type NamedValues = Box<[NamedArg]>;
 
 #[derive(Clone, PartialEq, Eq)]
 pub enum Expr {
     Ident(Name),
+    /// A named-argument label — `x` in `f({x: 1})`.
+    Key(Name),
     Path(Box<str>),
     Literal(Literal),
     Binary {
@@ -84,7 +94,6 @@ pub enum Expr {
     Return(Option<ExprId>),
 }
 
-
 /// The *syntactic* shape of a `type_name` node. Classified by
 /// [`ExprBuilder::type_shape`], which lives with the lowering because it is a
 /// property of the syntax rather than of the type.
@@ -141,9 +150,9 @@ pub trait ExprBuilder {
         }
     }
 
-    /// Ts grammar's hidden, flat `_identifier_path` yields sibling `identifier` nodes rather than a `member_expression`, 
+    /// Ts grammar's hidden, flat `_identifier_path` yields sibling `identifier` nodes rather than a `member_expression`,
     /// so a qualified path such as `Base.m` (`modifier_invocation`) or `L.f`
-    /// (`user_defined_type`) arrives as two identifiers. 
+    /// (`user_defined_type`) arrives as two identifiers.
     /// Folds them into the member chain, taking only the first would silently drop every later segment.
     fn lower_identifier_path(&mut self, node: Node) -> Option<(ExprId, NodeRange)> {
         let idents: Vec<Node> = node
@@ -156,10 +165,7 @@ pub trait ExprBuilder {
         for prop in idents.iter().skip(1) {
             let name = self.text(prop).into();
             expr = self.alloc_member_expr(
-                Expr::Member {
-                    obj: expr,
-                    prop: name,
-                },
+                Expr::Member { obj: expr, prop: name },
                 NodeRange {
                     start,
                     end: prop.end_byte() as u32,
@@ -172,19 +178,16 @@ pub trait ExprBuilder {
 
     fn lower_named_values(&mut self, node: Node) -> NamedValues {
         node.named_children(&mut node.walk())
-            .filter(|child| {
-                matches!(
-                    child.kind_id().into(),
-                    NodeKind::CALL_STRUCT_ARGUMENT | NodeKind::NAMED_ARGUMENT
-                )
-            })
+            .filter(|child| matches!(child.kind_id().into(), NodeKind::CALL_STRUCT_ARGUMENT | NodeKind::NAMED_ARGUMENT))
             .filter_map(|child| {
-                let name = child.child_by_field_id(FieldKind::NAME.into())?;
+                let key = child
+                    .child_by_field_id(FieldKind::NAME.into())
+                    .map(|key| self.alloc_expr(Expr::Key(self.text(&key).into()), key))?;
                 let value = child
                     .child_by_field_id(FieldKind::VALUE.into())
                     .filter(|value| !value.is_missing() && !value.has_error())
                     .and_then(|value| self.lower_expr(value))?;
-                Some((self.text(&name).into(), value))
+                Some(NamedArg { key, value })
             })
             .collect()
     }
@@ -216,7 +219,7 @@ pub trait ExprBuilder {
                 let ident = self.text(&node).into();
                 (ident != "_").then(|| self.alloc_expr(Expr::Ident(ident), node))
             }
-            // A qualified path in expression position is the flat `_identifier_path` 
+            // A qualified path in expression position is the flat `_identifier_path`
             NodeKind::USER_DEFINED_TYPE => self.lower_identifier_path(node).map(|(expr, _)| expr),
             NodeKind::PAYABLE_CONVERSION_EXPRESSION => {
                 let args = node
@@ -239,7 +242,9 @@ pub trait ExprBuilder {
                 Some(self.alloc_call_expr(expr, node, ident))
             }
             NodeKind::NEW_EXPRESSION => {
-                let ty = node.child_by_field_id(FieldKind::NAME.into()).and_then(|name| self.lower_expr(name));
+                let ty = node
+                    .child_by_field_id(FieldKind::NAME.into())
+                    .and_then(|name| self.lower_expr(name));
                 Some(self.alloc_expr(Expr::New { ty: ty? }, node))
             }
             NodeKind::INCOMPLETE_MEMBER_EXPRESSION => node
@@ -250,20 +255,9 @@ pub trait ExprBuilder {
                     .child_by_field_id(FieldKind::OBJECT.into())
                     .and_then(|obj| self.lower_expr(obj));
                 let prop = node.child_by_field_id(FieldKind::PROPERTY.into());
-                let (name, prop) = prop
-                    .map(|prop| {
-                        (self.text(&prop).into(), NodeRange::from(&prop))
-                    })
-                    .unzip();
+                let (name, prop) = prop.map(|prop| (self.text(&prop).into(), NodeRange::from(&prop))).unzip();
 
-                Some(self.alloc_member_expr(
-                    Expr::Member {
-                        obj: obj?,
-                        prop: name?,
-                    },
-                    NodeRange::from(&node),
-                    prop?,
-                ))
+                Some(self.alloc_member_expr(Expr::Member { obj: obj?, prop: name? }, NodeRange::from(&node), prop?))
             }
             NodeKind::TYPE_NAME if matches!(self.type_shape(node), TypeShape::Array) => {
                 let mut base = None;
@@ -275,13 +269,7 @@ pub trait ExprBuilder {
                         _ => {}
                     }
                 }
-                Some(self.alloc_expr(
-                    Expr::ArrayAccess {
-                        base: base?,
-                        index: size,
-                    },
-                    node,
-                ))
+                Some(self.alloc_expr(Expr::ArrayAccess { base: base?, index: size }, node))
             }
             NodeKind::CALL_ARGUMENT => {
                 let braced = node.child(0).is_some_and(|first| self.text(&first) == "{");
@@ -307,10 +295,7 @@ pub trait ExprBuilder {
                     })
                     .collect::<Box<_>>();
 
-                let call_expr = Expr::Call {
-                    callee: callee?,
-                    args,
-                };
+                let call_expr = Expr::Call { callee: callee?, args };
 
                 Some(self.alloc_call_expr(call_expr, node, ident))
             }
@@ -335,16 +320,8 @@ pub trait ExprBuilder {
                 // The operator is an anonymous token, so it is read from source;
                 // the operand is the node's one named child.
                 let arg = named_expr_child(node, 0).and_then(|arg| self.lower_expr(arg));
-                let op = node.child(0).and_then(|operator| {
-                    UnaryOp::parse(self.text(&operator))
-                });
-                Some(self.alloc_expr(
-                    Expr::Unary {
-                        op: op?,
-                        arg: arg?,
-                    },
-                    node,
-                ))
+                let op = node.child(0).and_then(|operator| UnaryOp::parse(self.text(&operator)));
+                Some(self.alloc_expr(Expr::Unary { op: op?, arg: arg? }, node))
             }
             NodeKind::UPDATE_EXPRESSION => {
                 // `x++` puts the operator after the operand and `++x` before it,
@@ -353,16 +330,8 @@ pub trait ExprBuilder {
                 let op = node
                     .children(&mut node.walk())
                     .find(|child| !child.is_named())
-                    .and_then(|token| {
-                        UpdateOp::parse(self.text(&token))
-                    });
-                Some(self.alloc_expr(
-                    Expr::Update {
-                        op: op?,
-                        arg: arg?,
-                    },
-                    node,
-                ))
+                    .and_then(|token| UpdateOp::parse(self.text(&token)));
+                Some(self.alloc_expr(Expr::Update { op: op?, arg: arg? }, node))
             }
             NodeKind::TERNARY_EXPRESSION => {
                 let mut cursor = node.walk();
@@ -380,12 +349,8 @@ pub trait ExprBuilder {
                 ))
             }
             NodeKind::ASSIGNMENT_EXPRESSION => {
-                let lhs = node
-                    .child_by_field_id(FieldKind::LEFT.into())
-                    .and_then(|lhs| self.lower_expr(lhs));
-                let rhs = node
-                    .child_by_field_id(FieldKind::RIGHT.into())
-                    .and_then(|rhs| self.lower_expr(rhs));
+                let lhs = node.child_by_field_id(FieldKind::LEFT.into()).and_then(|lhs| self.lower_expr(lhs));
+                let rhs = node.child_by_field_id(FieldKind::RIGHT.into()).and_then(|rhs| self.lower_expr(rhs));
                 Some(self.alloc_expr(
                     Expr::Assign {
                         lhs: lhs?,
@@ -396,18 +361,12 @@ pub trait ExprBuilder {
                 ))
             }
             NodeKind::AUGMENTED_ASSIGNMENT_EXPRESSION => {
-                let lhs = node
-                    .child_by_field_id(FieldKind::LEFT.into())
-                    .and_then(|lhs| self.lower_expr(lhs));
-                let rhs = node
-                    .child_by_field_id(FieldKind::RIGHT.into())
-                    .and_then(|rhs| self.lower_expr(rhs));
+                let lhs = node.child_by_field_id(FieldKind::LEFT.into()).and_then(|lhs| self.lower_expr(lhs));
+                let rhs = node.child_by_field_id(FieldKind::RIGHT.into()).and_then(|rhs| self.lower_expr(rhs));
                 let op = node
                     .children(&mut node.walk())
                     .filter(|child| !child.is_named())
-                    .find_map(|op| {
-                        BinaryOp::parse(self.text(&op).strip_suffix('=')?)
-                    });
+                    .find_map(|op| BinaryOp::parse(self.text(&op).strip_suffix('=')?));
                 Some(self.alloc_expr(
                     Expr::Assign {
                         lhs: lhs?,
@@ -424,13 +383,7 @@ pub trait ExprBuilder {
                 let index = node
                     .child_by_field_id(FieldKind::INDEX.into())
                     .and_then(|index| self.lower_expr(index));
-                Some(self.alloc_expr(
-                    Expr::ArrayAccess {
-                        base: base?,
-                        index,
-                    },
-                    node,
-                ))
+                Some(self.alloc_expr(Expr::ArrayAccess { base: base?, index }, node))
             }
             NodeKind::SLICE_ACCESS => {
                 let base = node
@@ -439,17 +392,8 @@ pub trait ExprBuilder {
                 let from = node
                     .child_by_field_id(FieldKind::FROM.into())
                     .and_then(|from| self.lower_expr(from));
-                let to = node
-                    .child_by_field_id(FieldKind::TO.into())
-                    .and_then(|to| self.lower_expr(to));
-                Some(self.alloc_expr(
-                    Expr::Slice {
-                        base: base?,
-                        from,
-                        to,
-                    },
-                    node,
-                ))
+                let to = node.child_by_field_id(FieldKind::TO.into()).and_then(|to| self.lower_expr(to));
+                Some(self.alloc_expr(Expr::Slice { base: base?, from, to }, node))
             }
             NodeKind::INLINE_ARRAY_EXPRESSION => {
                 let mut cursor = node.walk();
@@ -463,13 +407,7 @@ pub trait ExprBuilder {
                     .child_by_field_id(FieldKind::FUNCTION.into())
                     .and_then(|callee| self.lower_expr(callee));
                 let options = self.lower_named_values(node);
-                Some(self.alloc_expr(
-                    Expr::CallOptions {
-                        callee: callee?,
-                        options,
-                    },
-                    node,
-                ))
+                Some(self.alloc_expr(Expr::CallOptions { callee: callee?, options }, node))
             }
             NodeKind::EMIT_STATEMENT => {
                 //Emit statements are structured like expressions but not wrapped in an expression 🤷‍♂️
@@ -488,21 +426,13 @@ pub trait ExprBuilder {
                     })
                     .collect::<Box<_>>();
 
-                let call = self.alloc_call_expr(
-                    Expr::Call {
-                        callee: callee?,
-                        args,
-                    },
-                    node,
-                    ident,
-                );
+                let call = self.alloc_call_expr(Expr::Call { callee: callee?, args }, node, ident);
                 Some(self.alloc_wrapper_expr(Expr::Emit(call), node))
             }
             NodeKind::REVERT_STATEMENT => {
                 // `revert E(...)` names an error, `revert(...)` the builtin, and bare `revert;` neither — kept
                 // parseable so this layer can reject it.
-                let error_node = named_expr_child(node, 0)
-                    .filter(|child| child.kind_id() != NodeKind::REVERT_ARGUMENTS);
+                let error_node = named_expr_child(node, 0).filter(|child| child.kind_id() != NodeKind::REVERT_ARGUMENTS);
 
                 let args_node = node
                     .named_children(&mut node.walk())
@@ -526,12 +456,11 @@ pub trait ExprBuilder {
                 let (callee, ident) = match error_node {
                     Some(error) => (self.lower_expr(error), self.call_identifier(error)),
                     // `revert` is an anonymous token, so the name the resolver looks up is synthesised.
-                    None => {
-                        node.child(0)
+                    None => node
+                        .child(0)
                         .filter(|r| self.text(r) == "revert")
                         .map(|r| (self.alloc_expr(Expr::Ident("revert".into()), r), NodeRange::from(&r)))
-                        .unzip()
-                    }
+                        .unzip(),
                 };
 
                 // Bare `revert;` wraps the keyword alone, which `check_revert` reads as missing arguments.
@@ -539,19 +468,11 @@ pub trait ExprBuilder {
                     return Some(self.alloc_wrapper_expr(Expr::Revert(callee?), node));
                 }
 
-                let call = self.alloc_call_expr(
-                    Expr::Call {
-                        callee: callee?,
-                        args,
-                    },
-                    node,
-                    ident,
-                );
+                let call = self.alloc_call_expr(Expr::Call { callee: callee?, args }, node, ident);
                 Some(self.alloc_wrapper_expr(Expr::Revert(call), node))
             }
             NodeKind::RETURN_STATEMENT => {
-                let value = named_expr_child(node, 0)
-                    .and_then(|value| self.lower_expr(value));
+                let value = named_expr_child(node, 0).and_then(|value| self.lower_expr(value));
                 Some(self.alloc_expr(Expr::Return(value), node))
             }
             NodeKind::INHERITANCE_SPECIFIER => {
@@ -559,10 +480,7 @@ pub trait ExprBuilder {
                     .named_children(&mut node.walk())
                     .find(|n| n.kind_id() == NodeKind::USER_DEFINED_TYPE)
                     .and_then(|base| self.lower_identifier_path(base))?;
-                if !node
-                    .children(&mut node.walk())
-                    .any(|child| child.kind_id() == NodeKind::LPAREN)
-                {
+                if !node.children(&mut node.walk()).any(|child| child.kind_id() == NodeKind::LPAREN) {
                     return Some(callee);
                 }
                 let args = node
@@ -579,17 +497,14 @@ pub trait ExprBuilder {
                 Some(self.alloc_wrapper_expr(Expr::ModifierInv(call), node))
             }
             NodeKind::MODIFIER_INVOCATION | NodeKind::TYPECAST_EXPRESSION => {
-                // A modifier invocation's callee is _identifier_path see [`Self::lower_identifier_path`], 
-                // i.e. `Base.m()` and must be folded first into the member chain. 
+                // A modifier invocation's callee is _identifier_path see [`Self::lower_identifier_path`],
+                // i.e. `Base.m()` and must be folded first into the member chain.
                 // A cast's callee is a `primitive_type` node.
                 let callee = if node.kind_id() == NodeKind::MODIFIER_INVOCATION {
-                    self.lower_identifier_path(node)
-                        .map(|(callee, name)| (callee, Some(name)))
+                    self.lower_identifier_path(node).map(|(callee, name)| (callee, Some(name)))
                 } else {
-                    named_expr_child(node, 0).and_then(|name_node| {
-                        self.lower_expr(name_node)
-                            .map(|callee| (callee, self.call_identifier(name_node)))
-                    })
+                    named_expr_child(node, 0)
+                        .and_then(|name_node| self.lower_expr(name_node).map(|callee| (callee, self.call_identifier(name_node))))
                 };
 
                 let args = node
@@ -661,8 +576,11 @@ pub trait ExprBuilder {
     }
 }
 
-/// Named children minus `comment`. 
-fn named_expr_children<'tree, 'cursor>( node: Node<'tree>, cursor: &'cursor mut TreeCursor<'tree>, ) -> impl Iterator<Item = Node<'tree>> + 'cursor {
+/// Named children minus `comment`.
+fn named_expr_children<'tree, 'cursor>(
+    node: Node<'tree>,
+    cursor: &'cursor mut TreeCursor<'tree>,
+) -> impl Iterator<Item = Node<'tree>> + 'cursor {
     node.named_children(cursor).filter(|child| child.kind_id() != NodeKind::COMMENT)
 }
 
@@ -670,7 +588,6 @@ fn named_expr_children<'tree, 'cursor>( node: Node<'tree>, cursor: &'cursor mut 
 fn named_expr_child<'tree>(node: Node<'tree>, index: usize) -> Option<Node<'tree>> {
     named_expr_children(node, &mut node.walk()).nth(index)
 }
-
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BinaryOp {
@@ -810,7 +727,6 @@ impl UpdateOp {
     }
 }
 
-
 #[derive(Clone, PartialEq, Eq)]
 pub enum Literal {
     Boolean(bool),
@@ -874,11 +790,7 @@ impl Literal {
             .strip_prefix("0x")
             .or_else(|| normalized.strip_prefix("0X"))
             .filter(|hex| !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()))
-            .and_then(|hex| {
-                (hex.len() % 2 == 0)
-                    .then(|| u8::try_from(hex.len() / 2).ok())
-                    .flatten()
-            });
+            .and_then(|hex| (hex.len() % 2 == 0).then(|| u8::try_from(hex.len() / 2).ok()).flatten());
         match Self::parse_rational_value(text) {
             Some((num, den)) => LiteralKind::from_rational(num, den, exact_bytes),
             None => LiteralKind::Rational,
@@ -931,10 +843,7 @@ impl Literal {
         ];
         units
             .iter()
-            .find_map(|(unit, multiplier)| {
-                text.strip_suffix(unit)
-                    .map(|number| (number.trim_end(), BigInt::from(*multiplier)))
-            })
+            .find_map(|(unit, multiplier)| text.strip_suffix(unit).map(|number| (number.trim_end(), BigInt::from(*multiplier))))
             .unwrap_or((text, BigInt::from(1u8)))
     }
 
@@ -949,8 +858,9 @@ impl Literal {
 
     pub fn integer_value(&self) -> Option<BigInt> {
         match self {
-            Literal::Number(text) => Self::parse_rational_value(text)
-                .and_then(|(num, den)| (num.clone() % &den == BigInt::from(0u8)).then(|| num / den)),
+            Literal::Number(text) => {
+                Self::parse_rational_value(text).and_then(|(num, den)| (num.clone() % &den == BigInt::from(0u8)).then(|| num / den))
+            }
             _ => None,
         }
     }
@@ -971,9 +881,7 @@ impl Literal {
                 },
             },
             Literal::HexString(_) => match self.decoded_bytes() {
-                Some(bytes) => LiteralKind::Hex {
-                    len: bytes.len() as u32,
-                },
+                Some(bytes) => LiteralKind::Hex { len: bytes.len() as u32 },
                 None => LiteralKind::Hex { len: u32::MAX },
             },
             Literal::Boolean(_) => unreachable!("boolean literals lower to Primitive::Boolean"),
@@ -1023,9 +931,7 @@ fn decode_string(text: &str) -> Option<Vec<u8>> {
                 out.push((hi * 16 + lo) as u8);
             }
             'u' => {
-                let codepoint = (0..4).try_fold(0u32, |acc, _| {
-                    chars.next()?.to_digit(16).map(|digit| acc * 16 + digit)
-                })?;
+                let codepoint = (0..4).try_fold(0u32, |acc, _| chars.next()?.to_digit(16).map(|digit| acc * 16 + digit))?;
                 let c = char::from_u32(codepoint)?;
                 out.extend_from_slice(c.to_string().as_bytes());
             }
@@ -1037,10 +943,7 @@ fn decode_string(text: &str) -> Option<Vec<u8>> {
 
 /// Decodes `hex"…"` — the hex digit pairs, skipping `_` separators.
 fn decode_hex_string(text: &str) -> Option<Vec<u8>> {
-    let content = text
-        .trim()
-        .trim_start_matches("hex")
-        .trim_matches(|c| c == '"' || c == '\'');
+    let content = text.trim().trim_start_matches("hex").trim_matches(|c| c == '"' || c == '\'');
     let digits: Option<Vec<u8>> = content
         .chars()
         .filter(|c| *c != '_')
@@ -1064,10 +967,7 @@ mod tests {
             Literal::Number("1 ether".into()).integer_value(),
             Some(BigInt::from(1_000_000_000_000_000_000u64))
         );
-        assert_eq!(
-            Literal::Number("2 hours".into()).integer_value(),
-            Some(BigInt::from(7_200u64))
-        );
+        assert_eq!(Literal::Number("2 hours".into()).integer_value(), Some(BigInt::from(7_200u64)));
         assert_eq!(
             Literal::Number("3 gwei".into()).integer_value(),
             Some(BigInt::from(3_000_000_000u64))
@@ -1076,26 +976,11 @@ mod tests {
 
     #[test]
     fn string_literal_escapes_decode_to_the_bytes_they_produce() {
-        let cases = [
-            ("abc", 3),
-            (r"\n", 1),
-            (r"\x00\x00", 2),
-            (r"\u00e9", 2),
-            ("a\\\nb", 2),
-        ];
+        let cases = [("abc", 3), (r"\n", 1), (r"\x00\x00", 2), (r"\u00e9", 2), ("a\\\nb", 2)];
         for (content, expected) in cases {
-            let bytes = Literal::String(content.into())
-                .decoded_bytes()
-                .expect("{content:?} should decode");
-            assert_eq!(
-                bytes.len(),
-                expected,
-                "{content:?} should decode to {expected} bytes"
-            );
-            assert!(
-                str::from_utf8(&bytes).is_ok(),
-                "{content:?} should stay valid UTF-8"
-            );
+            let bytes = Literal::String(content.into()).decoded_bytes().expect("{content:?} should decode");
+            assert_eq!(bytes.len(), expected, "{content:?} should decode to {expected} bytes");
+            assert!(str::from_utf8(&bytes).is_ok(), "{content:?} should stay valid UTF-8");
         }
         let high_byte = Literal::String(r"\x80".into())
             .decoded_bytes()

@@ -5,12 +5,14 @@ use camino::Utf8Path;
 use rustc_hash::FxHashSet;
 
 use crate::ast::AstNode;
+use crate::ast::NodeRange;
 use crate::ast::kinds::{FieldKind, NodeKind};
+use crate::capabilities::lsp_range;
 use crate::hir::exprs::Name;
 use crate::ir::def_map::{DefId, ScopeEntry};
 use crate::paths::NormalizedPath;
 use crate::salsa::{Db, File, RootDb};
-use crate::utilities::{byte_to_position, remapping_for};
+use crate::utilities::remapping_for;
 use crate::workspace::Package;
 use lsp_types::{CompletionItem as LspCompletionItem, CompletionItemKind, CompletionTextEdit, Range, TextEdit};
 
@@ -271,9 +273,12 @@ fn render(dir_part: &str, rest: &str) -> String {
 
 /// The range of the string's contents, so the edit replaces the whole path.
 fn inside_quotes(db: &Db, file: File, node: tree_sitter::Node<'_>) -> Range {
-    let rope = db.rope(file);
-    Range {
-        start: byte_to_position(&rope, node.start_byte() + 1),
-        end: byte_to_position(&rope, node.end_byte() - 1),
-    }
+    lsp_range(
+        db,
+        file,
+        NodeRange {
+            start: (node.start_byte() + 1) as u32,
+            end: (node.end_byte() - 1) as u32,
+        },
+    )
 }

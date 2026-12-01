@@ -417,20 +417,13 @@ fn callable_signature(db: &dyn HirDb, def: &DefId) -> Option<String> {
             let params = data
                 .args
                 .iter()
-                .map(|id| {
-                    let local = &data.parameters[*id];
-                    let ty = data.syntax_store.types[*local.ty_ref()].to_string(&data.syntax_store.types);
-                    format!("{} {}", ty, local.name())
-                })
+                .map(|id| data.parameters[*id].signature(&data.syntax_store.types))
                 .collect::<Vec<_>>()
                 .join(", ");
             let ret = data
                 .rets
                 .iter()
-                .map(|id| {
-                    let local = &data.parameters[*id];
-                    data.syntax_store.types[*local.ty_ref()].to_string(&data.syntax_store.types)
-                })
+                .map(|id| data.parameters[*id].written_type(&data.syntax_store.types))
                 .collect::<Vec<_>>()
                 .join(", ");
             let mut signature = format!("function {}({params})", data.name);
@@ -452,10 +445,7 @@ fn callable_signature(db: &dyn HirDb, def: &DefId) -> Option<String> {
             let params = data
                 .parameters
                 .iter()
-                .map(|(_, p)| {
-                    let ty = data.syntax_store.types[*p.ty_ref()].to_string(&data.syntax_store.types);
-                    format!("{} {}", ty, p.name())
-                })
+                .map(|(_, p)| p.signature(&data.syntax_store.types))
                 .collect::<Vec<_>>()
                 .join(", ");
             Some(format!("event {}({params})", data.name))
@@ -465,10 +455,7 @@ fn callable_signature(db: &dyn HirDb, def: &DefId) -> Option<String> {
             let params = data
                 .parameters
                 .iter()
-                .map(|(_, p)| {
-                    let ty = data.syntax_store.types[*p.ty_ref()].to_string(&data.syntax_store.types);
-                    format!("{} {}", ty, p.name())
-                })
+                .map(|(_, p)| p.signature(&data.syntax_store.types))
                 .collect::<Vec<_>>()
                 .join(", ");
             Some(format!("error {}({params})", data.name))
@@ -478,10 +465,7 @@ fn callable_signature(db: &dyn HirDb, def: &DefId) -> Option<String> {
             let params = data
                 .parameters
                 .iter()
-                .map(|(_, local)| {
-                    let ty = data.syntax_store.types[*local.ty_ref()].to_string(&data.syntax_store.types);
-                    format!("{} {}", ty, local.name())
-                })
+                .map(|(_, local)| local.signature(&data.syntax_store.types))
                 .collect::<Vec<_>>()
                 .join(", ");
             Some(format!("modifier {}({params})", data.name))

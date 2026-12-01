@@ -4,7 +4,7 @@ use rustc_hash::FxHashMap;
 use crate::ast::NodeRange;
 use crate::hir::body_map::{BodyOwnerId, Local, LocalId, ScopeId};
 use crate::hir::diagnostics::DiagnosticAnchor;
-use crate::hir::exprs::{Expr, ExprId};
+use crate::hir::exprs::{Expr, ExprId, Name};
 use crate::hir::item_data::{Field, FieldId, SemanticId, Variant, VariantId};
 use crate::hir::types::{TyName, TyNameId};
 use crate::ir::def_map::DefId;
@@ -18,6 +18,17 @@ pub struct SyntaxStore {
     pub exprs: Arena<Expr>,
     /// The def's own declared name, when it has one.
     pub name: Option<ExprId>,
+}
+
+impl SyntaxStore {
+    /// The label of a named argument. `lower_named_values` builds the key as
+    /// `Expr::Key`; any other expression here is a lowering bug.
+    pub fn key_name(&self, key: ExprId) -> &Name {
+        match &self.exprs[key] {
+            Expr::Key(name) => name,
+            _ => unreachable!("a named argument's key is always `Expr::Key`"),
+        }
+    }
 }
 
 impl Default for SyntaxStore {

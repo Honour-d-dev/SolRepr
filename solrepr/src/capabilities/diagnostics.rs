@@ -2,16 +2,15 @@ use std::time::Duration;
 
 use crossbeam_channel::{Receiver, Sender};
 use lsp_types::{Diagnostic as LspDiagnostic, DiagnosticSeverity, NumberOrString};
-use ropey::Rope;
 use rustc_hash::FxHashMap;
 use tree_sitter::Node;
 use triomphe::Arc;
 
 use crate::ast::NodeRange;
 use crate::ast::kinds::NodeKind;
+use crate::capabilities::lsp_range;
 use crate::hir::diagnostics::{Diagnostic, DiagnosticCode, Severity, collect_diagnostics, normalize_diagnostics};
 use crate::salsa::{DbSnapshot, File, HirDb};
-use crate::utilities::byte_to_position;
 use crate::worker::{Job, coalesce, debounce};
 
 /// A pass answers an edit, so it is worth waiting out a burst of keystrokes
@@ -153,12 +152,11 @@ pub(crate) const MAX_PARSE_DIAGNOSTICS: usize = 100;
 
 #[salsa::tracked]
 pub fn lsp_diagnostics(db: &dyn HirDb, file: File) -> Arc<[LspDiagnostic]> {
-    let rope = file.text(db);
     let diagnostics = diagnostics(db, file);
     let mut converted = Vec::with_capacity(diagnostics.len());
     for diagnostic in diagnostics.iter() {
         db.unwind_if_revision_cancelled();
-        converted.push(to_lsp_diagnostic(db, &rope, diagnostic));
+        converted.push(to_lsp_diagnostic(db, file, diagnostic));
     }
     Arc::from(converted)
 }
@@ -230,7 +228,7 @@ pub(crate) fn collect_parse_errors(node: Node<'_>, source: &str, diagnostics: &m
     }
 }
 
-fn to_lsp_diagnostic(db: &dyn HirDb, rope: &Rope, diagnostic: &Diagnostic) -> LspDiagnostic {
+fn to_lsp_diagnostic(db: &dyn HirDb, file: File, diagnostic: &Diagnostic) -> LspDiagnostic {
     let related_information = if diagnostic.related.is_empty() {
         None
     } else {
@@ -240,14 +238,10 @@ fn to_lsp_diagnostic(db: &dyn HirDb, rope: &Rope, diagnostic: &Diagnostic) -> Ls
                 .iter()
                 .map(|r| {
                     let uri = r.file.path(db).to_url();
-                    let related_rope = r.file.text(db);
                     lsp_types::DiagnosticRelatedInformation {
                         location: lsp_types::Location {
                             uri,
-                            range: lsp_types::Range {
-                                start: byte_to_position(&related_rope, r.range.start as usize),
-                                end: byte_to_position(&related_rope, r.range.end as usize),
-                            },
+                            range: lsp_range(db, r.file, r.range),
                         },
                         message: r.message.clone(),
                     }
@@ -256,10 +250,7 @@ fn to_lsp_diagnostic(db: &dyn HirDb, rope: &Rope, diagnostic: &Diagnostic) -> Ls
         )
     };
     LspDiagnostic {
-        range: lsp_types::Range {
-            start: byte_to_position(rope, diagnostic.range.start as usize),
-            end: byte_to_position(rope, diagnostic.range.end as usize),
-        },
+        range: lsp_range(db, file, diagnostic.range),
         severity: Some(match diagnostic.severity {
             Severity::Error => DiagnosticSeverity::ERROR,
             Severity::Warning => DiagnosticSeverity::WARNING,

@@ -2,15 +2,11 @@ use la_arena::Arena;
 
 use crate::ast::{ContractId, EnumId, FunctionId, VarId};
 use crate::hir::body_map::{self, LocalId};
-use crate::hir::builtins::{
-    Builtin, BuiltinField, BuiltinFn, BuiltinTy, ParamSchema,
-};
+use crate::hir::builtins::{Builtin, BuiltinField, BuiltinFn, BuiltinTy, CREATION_CALL_OPTIONS, EXTERNAL_CALL_OPTIONS, ParamSchema};
 use crate::hir::exprs::{Literal, Name};
 use crate::hir::item_data::{FieldId, VariantId};
 use crate::hir::syntax_store::SyntaxStore;
-use crate::hir::types::{
-    CallKind, EXTERNAL_CALL_OPTIONS, Fn, Type, ViaTypeKind, Visibility, def_to_type,
-};
+use crate::hir::types::{CallKind, Fn, Type, ViaTypeKind, Visibility, def_to_type};
 use crate::ir::def_map::{CallableDefId, DefId};
 use crate::salsa::{FileId, HirDb};
 
@@ -52,8 +48,7 @@ pub struct Callable {
 impl Callable {
     pub fn new_direct(def: DefId) -> Self {
         Self {
-            origin: CallableOrigin::from_def(def)
-                .expect("the resolver only builds callables from callable defs"),
+            origin: CallableOrigin::from_def(def).expect("the resolver only builds callables from callable defs"),
             kind: CallKind::Direct,
         }
     }
@@ -98,8 +93,7 @@ impl Callable {
 
     pub fn new_bound(def: DefId) -> Self {
         Self {
-            origin: CallableOrigin::from_def(def)
-                .expect("a `using` entry only binds callable defs"),
+            origin: CallableOrigin::from_def(def).expect("a `using` entry only binds callable defs"),
             kind: CallKind::Bound,
         }
     }
@@ -107,10 +101,7 @@ impl Callable {
     /// Re-tag with the kind the resolver computed for the access path this
     /// callable was reached on.
     pub fn with_kind(&self, kind: CallKind) -> Self {
-        Self {
-            origin: self.origin,
-            kind,
-        }
+        Self { origin: self.origin, kind }
     }
 
     pub fn kind(&self) -> CallKind {
@@ -121,9 +112,9 @@ impl Callable {
         self.kind.is_external()
     }
 
-    pub fn options(&self) -> Option<&'static [&'static str]> {
+    pub fn options(&self) -> Option<&'static [BuiltinField]> {
         match &self.origin {
-            CallableOrigin::Def(CallableDefId::Constructor(_)) => Some(&["value", "salt"]),
+            CallableOrigin::Def(CallableDefId::Constructor(_)) => Some(CREATION_CALL_OPTIONS),
             _ if self.is_external() => Some(match &self.origin {
                 CallableOrigin::Builtin(b) => b.options(),
                 _ => EXTERNAL_CALL_OPTIONS,
@@ -144,12 +135,8 @@ impl Callable {
 
     pub fn is_invocable(&self, db: &dyn HirDb) -> bool {
         match self.kind {
-            CallKind::ViaType(ViaTypeKind::NonLibrary) => {
-                !matches!(self.origin, CallableOrigin::Def(CallableDefId::Function(_)))
-            }
-            CallKind::ViaType(ViaTypeKind::Library) => {
-                !matches!(self.origin, CallableOrigin::Def(CallableDefId::Modifier(_)))
-            }
+            CallKind::ViaType(ViaTypeKind::NonLibrary) => !matches!(self.origin, CallableOrigin::Def(CallableDefId::Function(_))),
+            CallKind::ViaType(ViaTypeKind::Library) => !matches!(self.origin, CallableOrigin::Def(CallableDefId::Modifier(_))),
             CallKind::Base(_) => match self.origin {
                 CallableOrigin::Def(CallableDefId::Function(id)) => {
                     let data = db.function_data(id);
@@ -202,76 +189,60 @@ impl Callable {
         self.schema() == ParamSchema::Intrinsic
     }
 
-    /// The parameters the callable is named by, as `(name, type-as-written)`
-    /// in declaration order — the keys and value types of an `f({ … })` group.
+    /// The parameters an `f({ … })` group names — `(local, name, type as
+    /// written)` in declaration order, after the implicit receiver.
     ///
-    /// A `using`-attached function's implicit receiver parameters are skipped:
-    pub fn named_parameters(&self, db: &dyn HirDb) -> Option<Box<[(Name, String)]>> {
+    /// `None` when some or all params have no names e.g f(uint)
+    /// An empty slice is a nameable callable with no parameters — `new B({})`
+    /// against an implicit constructor — which is not the same answer.
+    pub fn named_parameters(&self, db: &dyn HirDb) -> Option<Box<[(LocalId, Name, String)]>> {
         let skip = self.bound() as usize;
-        fn pairs(store: &SyntaxStore, parameters: &Arena<body_map::Local>, locals: impl Iterator<Item = LocalId>) -> Vec<(Name, String)> {
-            locals
-                .map(|id| {
-                    let local = &parameters[id];
-                    (
-                        local.name().clone(),
-                        store.types[*local.ty_ref()].to_string(&store.types),
-                    )
-                })
-                .collect()
-        }
-        let pairs = match &self.origin {
+        let params = match &self.origin {
             CallableOrigin::Def(CallableDefId::Function(id)) => {
                 let data = db.function_data(*id);
-                pairs(
-                    &data.syntax_store,
-                    &data.parameters,
-                    data.args.iter().copied().skip(skip),
-                )
+                collect(&data.syntax_store, &data.parameters, data.args[skip..].iter().copied())?
             }
             CallableOrigin::Def(CallableDefId::Constructor(id)) => match db.contract_data(*id).constructor {
+                // The implicit default constructor takes no arguments.
+                None => Box::default(),
                 Some(ctor) => {
                     let data = db.function_data(ctor);
-                    pairs(
-                        &data.syntax_store,
-                        &data.parameters,
-                        data.args.iter().copied().skip(skip),
-                    )
+                    collect(&data.syntax_store, &data.parameters, data.args[skip..].iter().copied())?
                 }
-                // The implicit default constructor takes no arguments.
-                None => Vec::new(),
             },
             CallableOrigin::Def(CallableDefId::Event(id)) => {
                 let data = db.event_data(*id);
-                pairs(
-                    &data.syntax_store,
-                    &data.parameters,
-                    data.parameters.iter().map(|(id, _)| id),
-                )
+                collect(&data.syntax_store, &data.parameters, data.parameters.iter().map(|(id, _)| id))?
             }
             CallableOrigin::Def(CallableDefId::Error(id)) => {
                 let data = db.error_data(*id);
-                pairs(
-                    &data.syntax_store,
-                    &data.parameters,
-                    data.parameters.iter().map(|(id, _)| id),
-                )
+                collect(&data.syntax_store, &data.parameters, data.parameters.iter().map(|(id, _)| id))?
             }
             CallableOrigin::Def(CallableDefId::Modifier(id)) => {
                 let data = db.modifier_data(*id);
-                pairs(
-                    &data.syntax_store,
-                    &data.parameters,
-                    data.parameters.iter().map(|(id, _)| id),
-                )
+                collect(&data.syntax_store, &data.parameters, data.parameters.iter().map(|(id, _)| id))?
             }
-            CallableOrigin::Def(CallableDefId::Getter(_))
-            | CallableOrigin::Builtin(_)
-            | CallableOrigin::Allocation(_) => return None,
+            CallableOrigin::Def(CallableDefId::Getter(_)) | CallableOrigin::Builtin(_) | CallableOrigin::Allocation(_) => return None,
         };
-        Some(pairs.into_boxed_slice())
+        Some(params)
     }
 }
 
+/// Each parameter's identity, name and type as written. `None` if any of them
+/// is unnamed — the group cannot spell that parameter.
+fn collect(
+    store: &SyntaxStore,
+    parameters: &Arena<body_map::Local>,
+    locals: impl Iterator<Item = LocalId>,
+) -> Option<Box<[(LocalId, Name, String)]>> {
+    locals
+        .map(|id| {
+            let local = &parameters[id];
+            Some((id, local.name()?.clone(), local.written_type(&store.types)))
+        })
+        .collect::<Option<Vec<_>>>()
+        .map(Vec::into_boxed_slice)
+}
 
 // ── Local / Field / Variant ────────────────────────────────────────────────
 
@@ -361,7 +332,6 @@ impl Resolution {
             None => Resolution::Type(Type::invalid(db)),
         }
     }
-
 }
 
 impl From<Builtin> for Resolution {

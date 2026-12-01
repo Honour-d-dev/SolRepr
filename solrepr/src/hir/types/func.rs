@@ -1,7 +1,6 @@
 use crate::ast::{ContractId, FunctionId, VarId};
-use crate::hir::builtins::{BuiltinFn, StaticName};
+use crate::hir::builtins::{BuiltinField, BuiltinFn, EXTERNAL_CALL_OPTIONS};
 use crate::hir::types::kind::TyKind;
-use crate::hir::types::primitive::Primitive;
 use crate::hir::types::syntax::{Location, Mutability, Visibility};
 use crate::hir::types::ty::{Ty, Type};
 use crate::ir::def_map::DefId;
@@ -26,20 +25,8 @@ impl<T> Default for Fn<T> {
     }
 }
 
-/// `{value, gas}` — the option set of an external message call.
-pub const EXTERNAL_CALL_OPTIONS: &[StaticName] = &["value", "gas"];
-
-/// The value type a call option expects; `None` for an unknown option.
-pub fn option_type(name: &str) -> Option<Primitive> {
-    match name {
-        "value" | "gas" => Some(Primitive::Uint(256)),
-        "salt" => Some(Primitive::FixedBytes(32)),
-        _ => None,
-    }
-}
-
 impl Fn<Type> {
-    pub fn options(&self) -> Option<&'static [StaticName]> {
+    pub fn options(&self) -> Option<&'static [BuiltinField]> {
         (self.visibility == Visibility::External).then_some(EXTERNAL_CALL_OPTIONS)
     }
 

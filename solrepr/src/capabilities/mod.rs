@@ -16,16 +16,16 @@ use crate::hir::body_map::LocalId;
 use crate::hir::item_data::{FieldId, SemanticId, VariantId};
 use crate::hir::resolution::{Field, Resolution};
 use crate::ir::def_map::DefId;
-use crate::salsa::{Db, File, HirDb};
-use crate::utilities::byte_to_position;
+use crate::salsa::{File, HirDb};
 
 /// A byte range in `file`, as an LSP range. The one conversion the capabilities
-/// share.
-pub(crate) fn lsp_range(db: &Db, file: File, range: NodeRange) -> Range {
-    let rope = db.rope(file);
+/// share, and the reason the encoding is reachable from the database.
+pub(crate) fn lsp_range(db: &dyn HirDb, file: File, range: NodeRange) -> Range {
+    let rope = file.text(db);
+    let encoding = db.encoding();
     Range {
-        start: byte_to_position(&rope, range.start as usize),
-        end: byte_to_position(&rope, range.end as usize),
+        start: encoding.position_of(&rope, range.start as usize),
+        end: encoding.position_of(&rope, range.end as usize),
     }
 }
 
@@ -56,8 +56,25 @@ impl Identity {
         }
     }
 
-    pub fn is_local(&self) -> bool {
-        matches!(self, Identity::Local { .. })
+    /// A body local or a return parameter.
+    /// An arg *parameter* is not local in this sense: its keys can be written at call
+    /// sites via named args syntax e.g f({x: 5})
+    pub fn is_local(&self, db: &dyn HirDb) -> bool {
+        match self {
+            Identity::Local { owner, local } => !is_parameter(db, *owner, *local),
+            _ => false,
+        }
+    }
+}
+
+/// Whether `local` is one of `owner`'s parameters.
+fn is_parameter(db: &dyn HirDb, owner: DefId, local: LocalId) -> bool {
+    match owner {
+        DefId::Function(id) => db.function_data(id).args.contains(&local),
+        DefId::Event(id) => db.event_data(id).parameters.iter().any(|(id, _)| id == local),
+        DefId::Error(id) => db.error_data(id).parameters.iter().any(|(id, _)| id == local),
+        DefId::Modifier(id) => db.modifier_data(id).parameters.iter().any(|(id, _)| id == local),
+        _ => false,
     }
 }
 

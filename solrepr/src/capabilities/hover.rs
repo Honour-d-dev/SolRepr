@@ -295,20 +295,13 @@ impl<'db> Hover<'db> {
         let params = fn_data
             .args
             .iter()
-            .map(|id| {
-                let local = &fn_data.parameters[*id];
-                let ty = fn_data.syntax_store.types[*local.ty_ref()].to_string(&fn_data.syntax_store.types);
-                format!("{} {}", ty, local.name())
-            })
+            .map(|id| fn_data.parameters[*id].signature(&fn_data.syntax_store.types))
             .collect::<Vec<_>>()
             .join(", ");
         let ret = fn_data
             .rets
             .iter()
-            .map(|id| {
-                let local = &fn_data.parameters[*id];
-                fn_data.syntax_store.types[*local.ty_ref()].to_string(&fn_data.syntax_store.types)
-            })
+            .map(|id| fn_data.parameters[*id].written_type(&fn_data.syntax_store.types))
             .collect::<Vec<_>>()
             .join(", ");
         let ret_str = if ret.is_empty() {
@@ -382,10 +375,7 @@ impl<'db> Hover<'db> {
         let params = mod_data
             .parameters
             .iter()
-            .map(|(_, local)| {
-                let ty = mod_data.syntax_store.types[*local.ty_ref()].to_string(&mod_data.syntax_store.types);
-                format!("{} {}", ty, local.name())
-            })
+            .map(|(_, local)| local.signature(&mod_data.syntax_store.types))
             .collect::<Vec<_>>()
             .join(", ");
         let specifiers = Self::inheritance_specifiers(mod_data.is_virtual, mod_data.override_specifier.as_ref(), &mod_data.syntax_store);
@@ -438,10 +428,7 @@ impl<'db> Hover<'db> {
         let params = event_data
             .parameters
             .iter()
-            .map(|(_, p)| {
-                let ty = event_data.syntax_store.types[*p.ty_ref()].to_string(&event_data.syntax_store.types);
-                format!("{} {}", ty, p.name())
-            })
+            .map(|(_, p)| p.signature(&event_data.syntax_store.types))
             .collect::<Vec<_>>()
             .join(", ");
         let doc = self.db.docs(DefId::Event(*event_id));
@@ -454,10 +441,7 @@ impl<'db> Hover<'db> {
         let params = error_data
             .parameters
             .iter()
-            .map(|(_, p)| {
-                let ty = error_data.syntax_store.types[*p.ty_ref()].to_string(&error_data.syntax_store.types);
-                format!("{} {}", ty, p.name())
-            })
+            .map(|(_, p)| p.signature(&error_data.syntax_store.types))
             .collect::<Vec<_>>()
             .join(", ");
         let doc = self.db.docs(DefId::Error(*error_id));
@@ -545,7 +529,6 @@ impl<'db> Hover<'db> {
     }
 
     pub(crate) fn format_local(&self, local: &Local, store: &SyntaxStore) -> String {
-        let ty = store.types[*local.ty_ref()].to_string(&store.types);
         let footer = match local.location(&store.types) {
             Some(Location::Storage(RefKind::Pointer)) => Some("storage pointer"),
             _ if matches!(&store.types[*local.ty_ref()], TyName::Fn(_)) => Some("function pointer"),
@@ -553,7 +536,7 @@ impl<'db> Hover<'db> {
         };
         HoverInfo {
             title: format!("{}", local.kind()),
-            signature: Some(format!("{ty} {}", local.name())),
+            signature: Some(local.signature(&store.types)),
             documentation: footer.map(|note| format!("*{note}*")),
             definition_link: None,
         }

@@ -38,7 +38,7 @@ pub type LocalId = Idx<Local>;
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct Local {
-    name: Name,
+    name: Option<Name>,
     kind: VariableKind,
     ty_ref: TyNameId,
     /// Allocation order in the body — replaces byte offsets for the
@@ -77,13 +77,7 @@ impl BodyMap {
 }
 
 impl Local {
-    pub fn new(
-        name: Name,
-        kind: VariableKind,
-        ty_ref: TyNameId,
-        order: u32,
-        init: Option<ExprId>,
-    ) -> Self {
+    pub fn new(name: Option<Name>, kind: VariableKind, ty_ref: TyNameId, order: u32, init: Option<ExprId>) -> Self {
         Self {
             name,
             kind,
@@ -93,8 +87,22 @@ impl Local {
         }
     }
 
-    pub fn name(&self) -> &Name {
-        &self.name
+    pub fn name(&self) -> Option<&Name> {
+        self.name.as_ref()
+    }
+
+    /// The type as written — the declaration without its name.
+    pub fn written_type(&self, types: &Arena<TyName>) -> String {
+        types[self.ty_ref].to_string(types)
+    }
+
+    /// The declaration as a signature spells it — `uint256 x`, or the bare type
+    /// when nothing names it.
+    pub fn signature(&self, types: &Arena<TyName>) -> String {
+        match &self.name {
+            Some(name) => format!("{} {name}", self.written_type(types)),
+            None => self.written_type(types),
+        }
     }
     pub fn kind(&self) -> VariableKind {
         self.kind
@@ -152,8 +160,8 @@ impl BodyBuilder {
             by_name: FxHashMap::default(),
         });
         for (local_id, local) in header.parameters.iter() {
-            if !local.name.is_empty() {
-                scopes[root_scope].by_name.insert(local.name.clone(), local_id);
+            if let Some(name) = &local.name {
+                scopes[root_scope].by_name.insert(name.clone(), local_id);
             }
         }
 
@@ -217,10 +225,9 @@ impl BodyBuilder {
                 NodeKind::VAR_DECLARATION_STATEMENT => self.collect_declaration(child),
                 // `try` statements expose bare parameters as direct descendants.
                 NodeKind::PARAMETER => self.add_local(child, VariableKind::Parameter, None),
-                NodeKind::STATEMENT
-                | NodeKind::IF_STATEMENT
-                | NodeKind::WHILE_STATEMENT
-                | NodeKind::DO_WHILE_STATEMENT => self.walk_block(child),
+                NodeKind::STATEMENT | NodeKind::IF_STATEMENT | NodeKind::WHILE_STATEMENT | NodeKind::DO_WHILE_STATEMENT => {
+                    self.walk_block(child)
+                }
                 NodeKind::BLOCK_STATEMENT | NodeKind::FOR_STATEMENT | NodeKind::TRY_STATEMENT => {
                     self.push_scope();
                     self.walk_block(child);
@@ -229,9 +236,7 @@ impl BodyBuilder {
                 NodeKind::EXPRESSION | NodeKind::EXPRESSION_STATEMENT => {
                     self.lower_expr(child);
                 }
-                NodeKind::EMIT_STATEMENT
-                | NodeKind::REVERT_STATEMENT
-                | NodeKind::RETURN_STATEMENT => {
+                NodeKind::EMIT_STATEMENT | NodeKind::REVERT_STATEMENT | NodeKind::RETURN_STATEMENT => {
                     self.lower_expr(child);
                 }
                 _ => {
@@ -265,18 +270,14 @@ impl BodyBuilder {
     }
 
     fn add_local(&mut self, node: Node, kind: VariableKind, init: Option<ExprId>) {
-        let mut name: Name = "".into();
+        let mut name: Option<Name> = None;
         let mut ty = None;
         let mut location = None;
         let mut range = None;
         for child in node.children(&mut node.walk()) {
             match child.kind_id().into() {
                 NodeKind::IDENTIFIER => {
-                    name = self
-                        .ast_root
-                        .text_by_range(child.byte_range())
-                        .trim()
-                        .into();
+                    name = Some(self.ast_root.text_by_range(child.byte_range()).trim().into());
                     range = Some(NodeRange::from(&child));
                 }
                 NodeKind::TYPE_NAME => ty = self.lower_type(child).map(|ty_ref| (ty_ref, child)),
@@ -287,32 +288,22 @@ impl BodyBuilder {
             }
         }
 
-        if name.is_empty() || ty.is_none() {
+        // An unnamed declaration — a tuple component, say — denotes nothing.
+        let (Some(name), Some(range), Some(ty)) = (name, range, ty) else {
             return;
-        }
-        let (ty_ref, ty_node) = ty.unwrap();
-        let range = range.unwrap();
+        };
+        let (ty_ref, ty_node) = ty;
         let ty_ref = match location {
             Some(loc) => self.alloc_type(TyName::Located { ty: ty_ref, loc }, ty_node),
             None => ty_ref,
         };
 
         let decl_order = self.next_order();
-        let local_id = self.locals.alloc(Local {
-            name: name.clone(),
-            kind,
-            ty_ref,
-            order: decl_order,
-            init,
-        });
+        let local_id = self.locals.alloc(Local::new(Some(name.clone()), kind, ty_ref, decl_order, init));
 
-        self.scopes[self.current_scope]
-            .by_name
-            .insert(name, local_id);
+        self.scopes[self.current_scope].by_name.insert(name, local_id);
         self.source_map.local_ranges.insert(local_id, range);
-        self.source_map
-            .range_to_semantic
-            .insert(range, SemanticId::Local(local_id));
+        self.source_map.range_to_semantic.insert(range, SemanticId::Local(local_id));
     }
 
     fn alloc_scope(&mut self) -> ScopeId {
@@ -364,27 +355,21 @@ impl ExprBuilder for BodyBuilder {
         let order = self.next_order();
         self.expr_orders.insert(expr_id, order);
         self.source_map.expr_ranges.insert(expr_id, range);
-        self.source_map
-            .range_to_semantic
-            .insert(range, SemanticId::Expr(expr_id));
+        self.source_map.range_to_semantic.insert(range, SemanticId::Expr(expr_id));
         self.expr_scopes.insert(expr_id, self.current_scope);
         expr_id
     }
 
     fn alloc_member_expr(&mut self, member: Expr, range: NodeRange, prop: NodeRange) -> ExprId {
         let mem_id = self.alloc_expr_range(member, range);
-        self.source_map
-            .range_to_semantic
-            .insert(prop, SemanticId::Expr(mem_id));
+        self.source_map.range_to_semantic.insert(prop, SemanticId::Expr(mem_id));
         mem_id
     }
 
     fn alloc_call_expr(&mut self, call: Expr, node: Node, ident: Option<NodeRange>) -> ExprId {
         let call_id = self.alloc_expr(call, node);
         if let Some(ident) = ident {
-            self.source_map
-                .range_to_semantic
-                .insert(ident, SemanticId::Expr(call_id));
+            self.source_map.range_to_semantic.insert(ident, SemanticId::Expr(call_id));
         };
         call_id
     }
@@ -393,9 +378,7 @@ impl ExprBuilder for BodyBuilder {
         let expr_id = self.syntax_store.exprs.alloc(expr);
         let order = self.next_order();
         self.expr_orders.insert(expr_id, order);
-        self.source_map
-            .expr_ranges
-            .insert(expr_id, NodeRange::from(&node));
+        self.source_map.expr_ranges.insert(expr_id, NodeRange::from(&node));
         self.expr_scopes.insert(expr_id, self.current_scope);
         expr_id
     }
@@ -406,9 +389,7 @@ impl TypeBuilder for BodyBuilder {
         let ty_ref_id = self.syntax_store.types.alloc(ty);
         let range = NodeRange::from(&node);
         self.source_map.ty_ref_ranges.insert(ty_ref_id, range);
-        self.source_map
-            .range_to_semantic
-            .insert(range, SemanticId::Type(ty_ref_id));
+        self.source_map.range_to_semantic.insert(range, SemanticId::Type(ty_ref_id));
         ty_ref_id
     }
 }

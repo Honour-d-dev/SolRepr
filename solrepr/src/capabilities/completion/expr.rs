@@ -32,14 +32,15 @@ pub(crate) fn complete_expr(
             _ => None,
         };
         for (local_id, local) in body.locals.iter() {
-            if local.name().is_empty() {
+            // An unnamed local denotes nothing, so there is nothing to offer.
+            let Some(name) = local.name() else {
                 continue;
-            }
+            };
             let visible = local_ranges
                 .as_ref()
                 .is_some_and(|map| map.local_ranges.get(local_id).is_some_and(|range| range.start <= offset));
             if visible {
-                acc.push(completion_item_for_local(local, &body.syntax_store));
+                acc.push(completion_item_for_local(local, name, &body.syntax_store));
             }
         }
     }
@@ -219,11 +220,11 @@ fn iterate_scope(
 }
 
 /// Build a completion item for a local variable.
-fn completion_item_for_local(local: &Local, store: &SyntaxStore) -> LspCompletionItem {
-    let ty = store.types[*local.ty_ref()].to_string(&store.types);
+fn completion_item_for_local(local: &Local, name: &Name, store: &SyntaxStore) -> LspCompletionItem {
+    let ty = local.written_type(&store.types);
     LspCompletionItem {
-        sort_text: Some(format!("0_{}", local.name())),
-        label: local.name().to_string(),
+        sort_text: Some(format!("0_{name}")),
+        label: name.to_string(),
         kind: Some(CompletionItemKind::VARIABLE),
         label_details: Some(CompletionItemLabelDetails {
             // `detail` is appended straight after the label, so it carries its
