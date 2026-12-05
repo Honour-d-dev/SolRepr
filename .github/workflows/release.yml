@@ -259,7 +259,9 @@ jobs:
       - name: "Download GitHub Artifacts"
         uses: actions/download-artifact@v8
         with:
-          pattern: artifacts-*
+          # Build artifacts only: `artifacts-dist-manifest` was uploaded a step ago in this
+          # job, and the artifact service can list it before it is downloadable.
+          pattern: artifacts-build-*
           path: artifacts
           merge-multiple: true
       - name: Cleanup
