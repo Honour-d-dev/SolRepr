@@ -72,41 +72,31 @@ impl Function {
     /// only what the source says.
     pub fn vis(&self) -> Option<Visibility> {
         let node = self.raw.node();
-        node.children(&mut node.walk()).find_map(|child| {
-            match child.kind_id().into() {
-                NodeKind::VISIBILITY | NodeKind::PUBLIC | NodeKind::INTERNAL => Some(
-                    Visibility::parse(self.raw.text_by_range(child.byte_range()).trim()),
-                ),
-                _ => None,
+        node.children(&mut node.walk()).find_map(|child| match child.kind_id().into() {
+            NodeKind::VISIBILITY | NodeKind::PUBLIC | NodeKind::INTERNAL => {
+                Some(Visibility::parse(self.raw.text_by_range(child.byte_range()).trim()))
             }
+            _ => None,
         })
     }
 
     /// The written mutability, if there is one.
     pub fn mutability(&self) -> Option<Mutability> {
         let node = self.raw.node();
-        node.children(&mut node.walk()).find_map(|child| {
-            match child.kind_id().into() {
-                NodeKind::STATE_MUTABILITY => Some(Mutability::parse(
-                    self.raw.text_by_range(child.byte_range()).trim(),
-                )),
-                NodeKind::PAYABLE => Some(Mutability::Payable),
-                _ => None,
-            }
+        node.children(&mut node.walk()).find_map(|child| match child.kind_id().into() {
+            NodeKind::STATE_MUTABILITY => Some(Mutability::parse(self.raw.text_by_range(child.byte_range()).trim())),
+            NodeKind::PAYABLE => Some(Mutability::Payable),
+            _ => None,
         })
     }
 
     pub fn is_virtual(&self) -> bool {
         let node = self.raw.node();
-        node.children(&mut node.walk())
-            .any(|child| child.kind_id() == NodeKind::VIRTUAL)
+        node.children(&mut node.walk()).any(|child| child.kind_id() == NodeKind::VIRTUAL)
     }
 
     pub fn has_body(&self) -> bool {
-        self.raw
-            .node()
-            .child_by_field_id(FieldKind::BODY.into())
-            .is_some()
+        self.raw.node().child_by_field_id(FieldKind::BODY.into()).is_some()
     }
 }
 
@@ -131,13 +121,9 @@ impl Var {
 
     pub fn vis(&self) -> Option<Visibility> {
         let node = self.raw.node();
-        node.children(&mut node.walk()).find_map(|child| {
-            match child.kind_id().into() {
-                NodeKind::VISIBILITY => Some(Visibility::parse(
-                    self.raw.text_by_range(child.byte_range()).trim(),
-                )),
-                _ => None,
-            }
+        node.children(&mut node.walk()).find_map(|child| match child.kind_id().into() {
+            NodeKind::VISIBILITY => Some(Visibility::parse(self.raw.text_by_range(child.byte_range()).trim())),
+            _ => None,
         })
     }
 }
@@ -165,10 +151,7 @@ impl Modifier {
     }
 
     pub fn has_body(&self) -> bool {
-        self.raw
-            .node()
-            .child_by_field_id(FieldKind::BODY.into())
-            .is_some()
+        self.raw.node().child_by_field_id(FieldKind::BODY.into()).is_some()
     }
 }
 
@@ -197,8 +180,7 @@ impl Using {
     pub fn sources(&self) -> Box<[Name]> {
         let mut sources = vec![];
         for source in self.raw.node().children(&mut self.raw.node().walk()) {
-            if source.kind_id() == NodeKind::TYPE_ALIAS || source.kind_id() == NodeKind::USING_ALIAS
-            {
+            if source.kind_id() == NodeKind::TYPE_ALIAS || source.kind_id() == NodeKind::USING_ALIAS {
                 sources.push(self.raw.text_by_range(source.byte_range()).into());
             }
         }
@@ -278,9 +260,7 @@ impl Import {
         match (name, alias) {
             (name, _) if !name.is_empty() => ImportKind::Named { symbols },
             (name, alias) if name.is_empty() && alias.is_empty() => ImportKind::Full,
-            (name, alias) if name.is_empty() && !alias.is_empty() => {
-                ImportKind::Namespace { alias }
-            }
+            (name, alias) if name.is_empty() && !alias.is_empty() => ImportKind::Namespace { alias },
             _ => ImportKind::Full, //never reached, match is logically exhaustive
         }
     }
@@ -294,7 +274,6 @@ impl Import {
             .trim_matches(['"', '\''])
     }
 }
-
 
 #[derive(PartialEq, Eq)]
 pub struct Path {
@@ -310,7 +289,6 @@ pub trait HasName: ToAstNode {
     }
 }
 
-
 pub trait HasBases: ToAstNode {
     fn bases(&self) -> Box<[Path]> {
         //@NOTE we repeat this logic in itemdata. do we make this take a cb that returns the box inner instead?
@@ -319,17 +297,14 @@ pub trait HasBases: ToAstNode {
             .named_children(&mut self.to_node_ref().node().walk())
             .filter_map(|n| {
                 if n.kind_id() == NodeKind::INHERITANCE_SPECIFIER {
-                    n.named_children(&mut n.walk()).find_map(|base| {
-                        if base.kind_id() == NodeKind::USER_DEFINED_TYPE {
-                            let segments = base
-                                .named_children(&mut base.walk())
-                                .map(|ident| self.to_node_ref().text_by_range(ident.byte_range()).into())
-                                .collect::<SmallVec<_>>();
-                            Some(Path { segments })
-                        } else {
-                            None
-                        }
-                    })
+                    // The grammar names the base in an `ancestor` field, so recovery arguments cannot be mistaken for it.
+                    let base = n.child_by_field_id(FieldKind::ANCESTOR.into())?;
+                    let segments = base
+                        .named_children(&mut base.walk())
+                        .filter(|ident| ident.kind_id() == NodeKind::IDENTIFIER)
+                        .map(|ident| self.to_node_ref().text_by_range(ident.byte_range()).into())
+                        .collect::<SmallVec<_>>();
+                    Some(Path { segments })
                 } else {
                     None
                 }
@@ -356,9 +331,7 @@ pub trait HasMembers: ToAstNode {
                         members.push(Item::Udvt(udvt));
                     }
                 }
-                NodeKind::FUNCTION_DEFINITION
-                | NodeKind::CONSTRUCTOR_DEFINITION
-                | NodeKind::FALLBACK_RECEIVE_DEFINITION => {
+                NodeKind::FUNCTION_DEFINITION | NodeKind::CONSTRUCTOR_DEFINITION | NodeKind::FALLBACK_RECEIVE_DEFINITION => {
                     if let Some(func) = Function::cast(self.to_node_ref().upcast(node)) {
                         members.push(Item::Function(func));
                     }
@@ -453,8 +426,6 @@ impl_ast_node!(
     Udvt, USER_DEFINED_TYPE_DEFINITION, HasName
 );
 
-
-
 /// Ast types union type so we can preserve underlying type identity
 /// as opposed to direct AstNode with no underlying type info
 /// so we go AstNode -> Specific Type -> Item
@@ -526,18 +497,14 @@ impl ToAstNode for Item {
             NodeKind::LIBRARY_DEFINITION => Some(Self::Library(Library::cast(node).unwrap())),
             NodeKind::STRUCT_DEFINITION => Some(Self::Struct(Struct::cast(node).unwrap())),
             NodeKind::ENUM_DEFINITION => Some(Self::Enum(Enum::cast(node).unwrap())),
-            NodeKind::FUNCTION_DEFINITION
-            | NodeKind::CONSTRUCTOR_DEFINITION
-            | NodeKind::FALLBACK_RECEIVE_DEFINITION => {
+            NodeKind::FUNCTION_DEFINITION | NodeKind::CONSTRUCTOR_DEFINITION | NodeKind::FALLBACK_RECEIVE_DEFINITION => {
                 Some(Self::Function(Function::cast(node).unwrap()))
             }
             NodeKind::EVENT_DEFINITION => Some(Self::Event(Event::cast(node).unwrap())),
             NodeKind::ERROR_DEFINITION => Some(Self::Error(Error::cast(node).unwrap())),
             NodeKind::MODIFIER_DEFINITION => Some(Self::Modifier(Modifier::cast(node).unwrap())),
             NodeKind::IMPORT_DIRECTIVE => Some(Self::Import(Import::cast(node).unwrap())),
-            NodeKind::STATE_VAR_DECLARATION | NodeKind::CONST_VAR_DECLARATION => {
-                Some(Self::Var(Var::cast(node).unwrap()))
-            }
+            NodeKind::STATE_VAR_DECLARATION | NodeKind::CONST_VAR_DECLARATION => Some(Self::Var(Var::cast(node).unwrap())),
             _ => None,
         }
     }

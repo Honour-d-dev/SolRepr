@@ -1,5 +1,6 @@
-use crate::ast::kinds::{FieldKind, NodeKind};
-use crate::ast::{AstNode, NodeRange};
+use crate::ast::NodeRange;
+use crate::hir::exprs::Name;
+use crate::hir::inference::Inference;
 use crate::hir::item_data::SemanticId;
 use crate::hir::resolution::Resolution;
 use crate::hir::resolver::Resolver;
@@ -7,7 +8,7 @@ use crate::hir::syntax_store::semantic_at;
 use crate::hir::types::{Ty, TyKind};
 use crate::ir::def_map::DefId;
 use crate::salsa::hir_db::{container_at, def_name};
-use crate::salsa::{Db, HirDb};
+use crate::salsa::{Db, HirDb, RootDb};
 use lsp_types::{CompletionItem as LspCompletionItem, CompletionItemKind, CompletionItemLabelDetails, InsertTextFormat};
 
 use super::CompletionFilter;
@@ -21,7 +22,7 @@ pub(crate) fn complete_dot(
     receiver: NodeRange,
     filter: CompletionFilter,
 ) -> Vec<LspCompletionItem> {
-    let Some(receiver) = infer_receiver(db, container, receiver) else {
+    let Some(receiver) = infer_receiver(db, resolver, container, receiver) else {
         return Vec::new();
     };
     resolver
@@ -37,93 +38,65 @@ pub(crate) fn complete_dot(
         .collect()
 }
 
-fn valid_member_expr(node: &tree_sitter::Node) -> bool {
-    node.kind_id() == NodeKind::INCOMPLETE_MEMBER_EXPRESSION || node.kind_id() == NodeKind::MEMBER_EXPRESSION
-}
-
-fn find_missing_member_property<'a>(node: tree_sitter::Node<'a>) -> Option<tree_sitter::Node<'a>> {
-    if node.kind_id() == NodeKind::MISSING_MEMBER_PROPERTY || (node.kind_id() == NodeKind::IDENTIFIER && node.is_missing()) {
-        return Some(node);
-    }
-
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        if let Some(property) = find_missing_member_property(child) {
-            return Some(property);
-        }
-    }
-    None
-}
-
-/// The receiver a dot completes on.
-///
-/// A member expression names its receiver in an `object` field. A type path still
-/// being written does not: `Lib.` is an error beside the completed prefix when
-/// nothing follows it, and a perfectly valid two-segment type when a name does —
-/// so the shape differs per slot and per what the user has typed so far. The one
-/// thing every shape shares is the dot immediately before the cursor, so the
-/// fallback reads the segment from the text.
-pub(super) fn extract_receiver(node: &AstNode, offset: u32) -> Option<NodeRange> {
-    let current = node.node();
-    // A string or comment holds no expression, so no dot inside one is a member
-    // access — `import "./Dep.|"` is a path separator, not a receiver.
-    if matches!(
-        current.kind_id().into(),
-        NodeKind::STRING_LITERAL | NodeKind::HEX_STRING_LITERAL | NodeKind::COMMENT
-    ) || current.kind() == "string"
-    {
-        return None;
-    }
-
-    let member = find_missing_member_property(current)
-        .and_then(|property| property.parent())
-        .filter(valid_member_expr)
-        .or_else(|| valid_member_expr(&current).then_some(current))
-        .or_else(|| current.parent().filter(valid_member_expr));
-
-    if let Some(receiver) = member.and_then(|member| member.child_by_field_id(FieldKind::OBJECT.into())) {
-        return Some(NodeRange::from(&receiver));
-    }
-    written_segment(node.ast().source(), offset)
-}
-
-/// The identifier before the dot at the cursor — `Lib.S.|` addresses `S`, whose
-/// own type reference carries the members wanted.
-fn written_segment(source: &str, offset: u32) -> Option<NodeRange> {
-    let bytes = source.as_bytes();
-    let mut cursor = (offset as usize).min(bytes.len());
-    while cursor > 0 && is_ident_byte(bytes[cursor - 1]) {
-        cursor -= 1;
-    }
-    let dot = cursor.checked_sub(1)?;
-    if bytes.get(dot) != Some(&b'.') {
-        return None;
-    }
-    let mut start = dot;
-    while start > 0 && is_ident_byte(bytes[start - 1]) {
-        start -= 1;
-    }
-    (start < dot && !bytes[start].is_ascii_digit()).then_some(NodeRange {
-        start: start as u32,
-        end: dot as u32,
-    })
-}
-
-fn is_ident_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'$'
-}
-
 /// Resolve and infer the receiver for dot completion.
-fn infer_receiver(db: &Db, container: DefId, range: NodeRange) -> Option<Ty> {
-    // At a cursor boundary the cursor node can be the declaration itself, which
-    // is outside its own container chain; the receiver's last byte names the
-    // container that actually lowered it.
+fn infer_receiver(db: &Db, resolver: &Resolver, container: DefId, range: NodeRange) -> Option<Ty> {
+    // The receiver's last byte names the container that lowered it, which can differ at a boundary.
     let owner = container_at(db, container.file(), range.end.saturating_sub(1)).unwrap_or(container);
     let inference = db.inference(owner);
-    let id = semantic_at(db, owner, range)?;
-    Some(match id {
-        SemanticId::Type(ty_ref_id) => Ty::new(db, TyKind::Type(inference.ty(ty_ref_id))),
-        _ => inference.sem_ty(id),
+    if let Some(id) = semantic_at(db, owner, range) {
+        return Some(match id {
+            SemanticId::Type(ty_ref_id) => Ty::new(db, TyKind::Type(inference.ty(ty_ref_id))),
+            _ => inference.sem_ty(id),
+        });
+    }
+    let text = db.text(container.file());
+    let receiver = text.get(range.start as usize..range.end as usize)?;
+    // A slot no builder visits: the text still names the path, so walk it through the resolver.
+    if receiver
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b == b'.')
+        && let Some(ty) = infer_path(db, resolver, &inference, receiver)
+    {
+        return Some(ty);
+    }
+    // Recovery leaves the identifier unlowered; the text still names a local, which carries its type.
+    let name = Name::from(receiver.to_string());
+    let body = resolver.body()?;
+    body.locals
+        .iter()
+        .find(|(_, local)| local.name() == Some(&name))
+        .map(|(_, local)| inference.ty(*local.ty_ref()).ty())
+}
+
+/// A receiver no builder lowered, walked segment by segment through the resolver.
+fn infer_path(db: &Db, resolver: &Resolver, inference: &Inference, path: &str) -> Option<Ty> {
+    let mut segments = path.split('.');
+    // A dangling path has no allocation order, so the lookup is permissive.
+    let head = resolver.resolve_name_in(&segments.next()?.into(), None, u32::MAX, false)?;
+    let mut ty = resolution_ty(db, inference, head)?;
+    for segment in segments {
+        // `effective_resolution` already rejects an overload set or a callable.
+        let resolution = resolver.member_named(ty, &segment.into()).effective_resolution()?;
+        ty = match resolution {
+            Resolution::Callable(_) | Resolution::Callables(_) => return None,
+            resolution => resolution_ty(db, inference, resolution)?,
+        };
+    }
+    Some(ty)
+}
+
+/// The type a resolved name has, for the shapes a dangling receiver can be.
+fn resolution_ty(db: &Db, inference: &Inference, resolution: Resolution) -> Option<Ty> {
+    Some(match resolution {
+        Resolution::Module(file) => Ty::new(db, TyKind::Module(file)),
+        Resolution::Type(ty) => Ty::new(db, TyKind::Type(ty)),
+        Resolution::Field(field) => {
+            let (_, id) = field.struct_field()?;
+            inference.fields.get(id)?.ty()
+        }
+        Resolution::Variant(variant) => inference.variants.get(variant.id)?.ty(),
+        // A callable, a builtin, a literal, `this`/`super`: no projection outside the inferer.
+        _ => return None,
     })
 }
 

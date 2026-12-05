@@ -16,20 +16,20 @@ use crate::utilities::remapping_for;
 use crate::workspace::Package;
 use lsp_types::{CompletionItem as LspCompletionItem, CompletionItemKind, CompletionTextEdit, Range, TextEdit};
 
+use super::CompletionContextKind;
+use super::context::contains_word;
 use super::items::{completion_kind_for_def, documentation_for_def, label_details_for_def};
-use super::{CompletionContextKind, contains_word, text_before};
+use crate::capabilities::cursor::Cursor;
 
 /// A named-import list, from a `{` or `,` trigger.
 ///
 /// The cursor can sit on a comment or an `import_name` inside the directive
 /// (between names), so the trigger path walks up to the directive itself.
-pub(super) fn import_names_context(node: &AstNode, offset: u32) -> Option<CompletionContextKind> {
-    let ast = node.ast();
-    let source = ast.source();
-    let mut current = Some(node.node());
+pub(super) fn import_names_context(cursor: &Cursor) -> Option<CompletionContextKind> {
+    let mut current = Some(cursor.node.node());
     while let Some(directive) = current {
         if directive.kind_id() == u16::from(NodeKind::IMPORT_DIRECTIVE) {
-            return import_list_context(directive, source, offset);
+            return import_list_context(cursor, directive);
         }
         current = directive.parent();
     }
@@ -41,8 +41,9 @@ pub(super) fn import_names_context(node: &AstNode, offset: u32) -> Option<Comple
 /// The directive is a single node with no node for the braces, so the list
 /// position is read from the text: after `{`, before `}`, and not past an `as`
 /// (which starts a fresh alias).
-pub(super) fn import_list_context(node: tree_sitter::Node<'_>, source: &str, offset: u32) -> Option<CompletionContextKind> {
-    let text = text_before(node, source, offset);
+pub(super) fn import_list_context(cursor: &Cursor, node: tree_sitter::Node<'_>) -> Option<CompletionContextKind> {
+    let source = cursor.source();
+    let text = cursor.text_before(node);
     let open = text.rfind('{')?;
     if text[open..].contains('}') || contains_word(&text[open + 1..], "as") {
         return None;
@@ -153,8 +154,7 @@ pub(super) fn is_import_source(node: tree_sitter::Node<'_>) -> bool {
 /// level and the list stays short.
 pub(super) fn complete_import_path(db: &Db, file: File, source_node: &AstNode, offset: u32) -> Vec<LspCompletionItem> {
     let node = source_node.node();
-    let ast = source_node.ast();
-    let source = ast.source();
+    let source = source_node.source();
     let content_start = node.start_byte() + 1;
     let Some(typed) = source.get(content_start..offset as usize) else {
         return Vec::new();

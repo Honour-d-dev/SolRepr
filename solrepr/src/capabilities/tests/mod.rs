@@ -1,4 +1,5 @@
 mod completion;
+mod cursor;
 mod diagnostics;
 mod folding;
 mod hover;

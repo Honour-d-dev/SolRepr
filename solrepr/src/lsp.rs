@@ -5,6 +5,7 @@ use crate::capabilities::folding::folding_ranges;
 use crate::capabilities::hover::hover;
 use crate::capabilities::references::references;
 use crate::capabilities::rename::{prepare_rename, rename};
+use crate::capabilities::semantic_tokens::{capabilities as semantic_token_capabilities, semantic_tokens};
 use crate::capabilities::symbols::document_symbols;
 use crate::capabilities::view_ast::{ViewAstRequest, view_ast};
 use crate::capabilities::view_hir::{ViewHirRequest, view_hir};
@@ -27,7 +28,7 @@ use lsp_types::notification::{
 };
 use lsp_types::request::{
     Completion as CompletionRequest, DocumentSymbolRequest, FoldingRangeRequest, GotoDefinition, HoverRequest, PrepareRenameRequest,
-    References, Rename, Request as LspRequest, Shutdown,
+    References, Rename, Request as LspRequest, SemanticTokensFullRequest, Shutdown,
 };
 use lsp_types::{
     CompletionOptions, Diagnostic as LspDiagnostic, DidChangeTextDocumentParams, DidChangeWatchedFilesParams,
@@ -81,6 +82,7 @@ impl LspServer {
                 hover_provider: Some(HoverProviderCapability::Simple(true)),
                 definition_provider: Some(OneOf::Left(true)),
                 document_symbol_provider: Some(OneOf::Left(true)),
+                semantic_tokens_provider: Some(semantic_token_capabilities()),
                 folding_range_provider: Some(FoldingRangeProviderCapability::Simple(true)),
                 references_provider: Some(OneOf::Left(true)),
                 rename_provider: Some(OneOf::Right(RenameOptions {
@@ -200,6 +202,7 @@ impl LspServer {
             References::METHOD => references(&self.db, request),
             PrepareRenameRequest::METHOD => prepare_rename(&self.db, request),
             Rename::METHOD => rename(&self.db, request),
+            SemanticTokensFullRequest::METHOD => semantic_tokens(&self.db, request),
             CompletionRequest::METHOD => completion(&self.db, request),
             ViewHirRequest::METHOD => view_hir(&self.db, request),
             ViewAstRequest::METHOD => view_ast(&self.db, request),

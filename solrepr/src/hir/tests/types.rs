@@ -1,4 +1,5 @@
 use crate::hir::builtins::BuiltinTy;
+use crate::hir::exprs::Literal;
 use crate::hir::tests::helper::{find_contract, find_error, find_event, make_test_db};
 use crate::hir::types::*;
 use crate::ir::def_map::DefId;
@@ -6,7 +7,6 @@ use crate::ir::def_map::DefId;
 fn primitive(value: Primitive) -> TyKind {
     TyKind::Primitive(value)
 }
-
 
 #[test]
 fn error_and_event_type_display_include_parameter_lists() {
@@ -25,78 +25,30 @@ fn error_and_event_type_display_include_parameter_lists() {
         unreachable!()
     };
 
-    assert_eq!(
-        TyKind::Error(error).display(&db),
-        "error Failure(uint256 code, address)"
-    );
-    assert_eq!(
-        TyKind::Event(event).display(&db),
-        "event Changed(address from, uint256 tokenId)"
-    );
+    assert_eq!(TyKind::Error(error).display(&db), "error Failure(uint256 code, address)");
+    assert_eq!(TyKind::Event(event).display(&db), "event Changed(address from, uint256 tokenId)");
 }
 
 #[test]
 fn primitive_implicit_conversions_match_solidity_directions() {
-    assert_eq!(
-        Primitive::Uint(8).implicitly_converts_to(&Primitive::Uint(16)),
-        Some(1)
-    );
-    assert_eq!(
-        Primitive::Uint(16).implicitly_converts_to(&Primitive::Uint(8)),
-        None
-    );
-    assert_eq!(
-        Primitive::Int(8).implicitly_converts_to(&Primitive::Int(16)),
-        Some(1)
-    );
+    assert_eq!(Primitive::Uint(8).implicitly_converts_to(&Primitive::Uint(16)), Some(1));
+    assert_eq!(Primitive::Uint(16).implicitly_converts_to(&Primitive::Uint(8)), None);
+    assert_eq!(Primitive::Int(8).implicitly_converts_to(&Primitive::Int(16)), Some(1));
     // A sign change costs more than a widening: solc prefers `uint256` over
     // `int256` for an unsigned argument.
-    assert_eq!(
-        Primitive::Uint(8).implicitly_converts_to(&Primitive::Int(16)),
-        Some(2)
-    );
-    assert_eq!(
-        Primitive::Int(8).implicitly_converts_to(&Primitive::Uint(16)),
-        None
-    );
-    assert_eq!(
-        Primitive::FixedBytes(4).implicitly_converts_to(&Primitive::FixedBytes(8)),
-        Some(1)
-    );
-    assert_eq!(
-        Primitive::AddressPayable.implicitly_converts_to(&Primitive::Address),
-        Some(1)
-    );
-    assert_eq!(
-        Primitive::Address.implicitly_converts_to(&Primitive::AddressPayable),
-        None
-    );
-    assert_eq!(
-        Primitive::Address.implicitly_converts_to(&Primitive::FixedBytes(20)),
-        None
-    );
-    assert_eq!(
-        Primitive::FixedBytes(20).implicitly_converts_to(&Primitive::Address),
-        None
-    );
+    assert_eq!(Primitive::Uint(8).implicitly_converts_to(&Primitive::Int(16)), Some(2));
+    assert_eq!(Primitive::Int(8).implicitly_converts_to(&Primitive::Uint(16)), None);
+    assert_eq!(Primitive::FixedBytes(4).implicitly_converts_to(&Primitive::FixedBytes(8)), Some(1));
+    assert_eq!(Primitive::AddressPayable.implicitly_converts_to(&Primitive::Address), Some(1));
+    assert_eq!(Primitive::Address.implicitly_converts_to(&Primitive::AddressPayable), None);
+    assert_eq!(Primitive::Address.implicitly_converts_to(&Primitive::FixedBytes(20)), None);
+    assert_eq!(Primitive::FixedBytes(20).implicitly_converts_to(&Primitive::Address), None);
     // No fixed-size byte array converts to `bytes`, implicitly or explicitly
     // (`bytes4` is not a `bytes` prefix; solc 0.8.33 rejects both).
-    assert_eq!(
-        Primitive::FixedBytes(4).implicitly_converts_to(&Primitive::Bytes),
-        None
-    );
-    assert_eq!(
-        Primitive::String.implicitly_converts_to(&Primitive::Bytes),
-        None
-    );
-    assert_eq!(
-        Primitive::Bytes.implicitly_converts_to(&Primitive::String),
-        None
-    );
-    assert_eq!(
-        Primitive::parse("address payable"),
-        Primitive::AddressPayable
-    );
+    assert_eq!(Primitive::FixedBytes(4).implicitly_converts_to(&Primitive::Bytes), None);
+    assert_eq!(Primitive::String.implicitly_converts_to(&Primitive::Bytes), None);
+    assert_eq!(Primitive::Bytes.implicitly_converts_to(&Primitive::String), None);
+    assert_eq!(Primitive::parse("address payable"), Primitive::AddressPayable);
     assert_eq!(Primitive::parse("uint"), Primitive::Uint(256));
     assert_eq!(Primitive::parse("uint7"), Primitive::Undefined);
     assert_eq!(Primitive::parse("bytes33"), Primitive::Undefined);
@@ -142,20 +94,13 @@ fn non_assignable_types_are_never_conversion_targets() {
     let targets = [
         Ty::new(&db, TyKind::Meta(name)),
         Ty::new(&db, TyKind::Type(name)),
-        Ty::new(
-            &db,
-            TyKind::Builtin(BuiltinTy::Msg),
-        ),
+        Ty::new(&db, TyKind::Builtin(BuiltinTy::Msg)),
         Ty::new(&db, TyKind::Literal(LiteralKind::Rational)),
     ];
 
     for target in targets {
         let kind = target.kind(&db);
-        assert!(
-            !kind.is_nameable(),
-            "{} should not be nameable",
-            kind.display(&db)
-        );
+        assert!(!kind.is_nameable(), "{} should not be nameable", kind.display(&db));
         assert_eq!(
             byte.implicitly_converts_to(target, &db),
             None,
@@ -262,124 +207,40 @@ fn reference_kinds_decide_the_data_location_rule() {
 #[test]
 fn primitive_explicit_conversions_match_solidity_directions() {
     // Integer to integer: same width, or same signedness.
-    assert!(
-        Primitive::Uint(256)
-            .explicitly_converts_to(&Primitive::Uint(8))
-            .is_some()
-    );
-    assert!(
-        Primitive::Uint(8)
-            .explicitly_converts_to(&Primitive::Int(8))
-            .is_some()
-    );
-    assert!(
-        Primitive::Int(8)
-            .explicitly_converts_to(&Primitive::Uint(8))
-            .is_some()
-    );
-    assert!(
-        Primitive::Int(16)
-            .explicitly_converts_to(&Primitive::Uint(8))
-            .is_none()
-    );
+    assert!(Primitive::Uint(256).explicitly_converts_to(&Primitive::Uint(8)).is_some());
+    assert!(Primitive::Uint(8).explicitly_converts_to(&Primitive::Int(8)).is_some());
+    assert!(Primitive::Int(8).explicitly_converts_to(&Primitive::Uint(8)).is_some());
+    assert!(Primitive::Int(16).explicitly_converts_to(&Primitive::Uint(8)).is_none());
     // 160 bits, unsigned, non-payable only.
-    assert!(
-        Primitive::Uint(160)
-            .explicitly_converts_to(&Primitive::Address)
-            .is_some()
-    );
-    assert!(
-        Primitive::Uint(256)
-            .explicitly_converts_to(&Primitive::Address)
-            .is_none()
-    );
-    assert!(
-        Primitive::Address
-            .explicitly_converts_to(&Primitive::Uint(160))
-            .is_some()
-    );
-    assert!(
-        Primitive::Address
-            .explicitly_converts_to(&Primitive::FixedBytes(20))
-            .is_some()
-    );
-    assert!(
-        Primitive::AddressPayable
-            .explicitly_converts_to(&Primitive::Uint(160))
-            .is_none()
-    );
+    assert!(Primitive::Uint(160).explicitly_converts_to(&Primitive::Address).is_some());
+    assert!(Primitive::Uint(256).explicitly_converts_to(&Primitive::Address).is_none());
+    assert!(Primitive::Address.explicitly_converts_to(&Primitive::Uint(160)).is_some());
+    assert!(Primitive::Address.explicitly_converts_to(&Primitive::FixedBytes(20)).is_some());
+    assert!(Primitive::AddressPayable.explicitly_converts_to(&Primitive::Uint(160)).is_none());
     // Any address to any address, so `payable(address)` works.
-    assert!(
-        Primitive::Address
-            .explicitly_converts_to(&Primitive::AddressPayable)
-            .is_some()
-    );
+    assert!(Primitive::Address.explicitly_converts_to(&Primitive::AddressPayable).is_some());
     // Fixed bytes: matching width to an *unsigned* integer, 20 bytes to an
     // address, and any fixed bytes to any other.
-    assert!(
-        Primitive::FixedBytes(32)
-            .explicitly_converts_to(&Primitive::Uint(256))
-            .is_some()
-    );
-    assert!(
-        Primitive::FixedBytes(32)
-            .explicitly_converts_to(&Primitive::Int(256))
-            .is_none()
-    );
-    assert!(
-        Primitive::FixedBytes(20)
-            .explicitly_converts_to(&Primitive::Address)
-            .is_some()
-    );
-    assert!(
-        Primitive::FixedBytes(3)
-            .explicitly_converts_to(&Primitive::Address)
-            .is_none()
-    );
+    assert!(Primitive::FixedBytes(32).explicitly_converts_to(&Primitive::Uint(256)).is_some());
+    assert!(Primitive::FixedBytes(32).explicitly_converts_to(&Primitive::Int(256)).is_none());
+    assert!(Primitive::FixedBytes(20).explicitly_converts_to(&Primitive::Address).is_some());
+    assert!(Primitive::FixedBytes(3).explicitly_converts_to(&Primitive::Address).is_none());
     assert!(
         Primitive::FixedBytes(32)
             .explicitly_converts_to(&Primitive::FixedBytes(1))
             .is_some()
     );
     // `bytes`/`string` both ways, and `bytes` (not `string`) to `bytesN`.
-    assert!(
-        Primitive::Bytes
-            .explicitly_converts_to(&Primitive::String)
-            .is_some()
-    );
-    assert!(
-        Primitive::String
-            .explicitly_converts_to(&Primitive::Bytes)
-            .is_some()
-    );
-    assert!(
-        Primitive::Bytes
-            .explicitly_converts_to(&Primitive::FixedBytes(32))
-            .is_some()
-    );
-    assert!(
-        Primitive::String
-            .explicitly_converts_to(&Primitive::FixedBytes(32))
-            .is_none()
-    );
+    assert!(Primitive::Bytes.explicitly_converts_to(&Primitive::String).is_some());
+    assert!(Primitive::String.explicitly_converts_to(&Primitive::Bytes).is_some());
+    assert!(Primitive::Bytes.explicitly_converts_to(&Primitive::FixedBytes(32)).is_some());
+    assert!(Primitive::String.explicitly_converts_to(&Primitive::FixedBytes(32)).is_none());
     // Nothing converts *to* `bytes` from a fixed-size array — not even
     // explicitly (`bytes(bytes32(0))` is rejected by solc).
-    assert!(
-        Primitive::FixedBytes(32)
-            .explicitly_converts_to(&Primitive::Bytes)
-            .is_none()
-    );
+    assert!(Primitive::FixedBytes(32).explicitly_converts_to(&Primitive::Bytes).is_none());
     // A bool is only itself.
-    assert!(
-        Primitive::Boolean
-            .explicitly_converts_to(&Primitive::Uint(8))
-            .is_none()
-    );
-    assert!(
-        Primitive::Uint(8)
-            .explicitly_converts_to(&Primitive::Boolean)
-            .is_none()
-    );
+    assert!(Primitive::Boolean.explicitly_converts_to(&Primitive::Uint(8)).is_none());
+    assert!(Primitive::Uint(8).explicitly_converts_to(&Primitive::Boolean).is_none());
 }
 
 /// solc rejects `uint8(-1)` and accepts `int8(-1)`. Pinned on the relation
@@ -420,26 +281,10 @@ fn integer_literals_are_value_sensitive() {
         exact_bytes: None,
     };
 
-    assert!(
-        small
-            .implicitly_converts_to(&primitive(Primitive::Uint(8)))
-            .is_some()
-    );
-    assert!(
-        large
-            .implicitly_converts_to(&primitive(Primitive::Uint(8)))
-            .is_none()
-    );
-    assert!(
-        negative
-            .implicitly_converts_to(&primitive(Primitive::Int(8)))
-            .is_some()
-    );
-    assert!(
-        negative
-            .implicitly_converts_to(&primitive(Primitive::Uint(8)))
-            .is_none()
-    );
+    assert!(small.implicitly_converts_to(&primitive(Primitive::Uint(8))).is_some());
+    assert!(large.implicitly_converts_to(&primitive(Primitive::Uint(8))).is_none());
+    assert!(negative.implicitly_converts_to(&primitive(Primitive::Int(8))).is_some());
+    assert!(negative.implicitly_converts_to(&primitive(Primitive::Uint(8))).is_none());
 }
 
 #[test]
@@ -450,70 +295,77 @@ fn integer_literal_signed_boundaries() {
         min_bits,
         exact_bytes: None,
     };
+    assert!(int(false, 7).implicitly_converts_to(&primitive(Primitive::Int(8))).is_some()); // 127
+    assert!(int(false, 8).implicitly_converts_to(&primitive(Primitive::Int(8))).is_none()); // 128
+    assert!(int(false, 8).implicitly_converts_to(&primitive(Primitive::Int(16))).is_some());
+    assert!(int(true, 7).implicitly_converts_to(&primitive(Primitive::Int(8))).is_some()); // -128
+    assert!(int(true, 8).implicitly_converts_to(&primitive(Primitive::Int(8))).is_none()); // -129
+    assert!(int(true, 8).implicitly_converts_to(&primitive(Primitive::Int(16))).is_some());
+}
+
+/// A 40-hex-digit literal is an `address`, so it converts like one.
+#[test]
+fn address_literals_are_typed_address() {
+    let (db, _file) = make_test_db("contract C {}");
+    let address_literal = Literal::Number("0x5B38Da6a701c568545dCfcB03FcB875f56beddC4".into()).ty(&db);
+    assert_eq!(address_literal.kind(&db).display(&db), "address");
+
     assert!(
-        int(false, 7)
-            .implicitly_converts_to(&primitive(Primitive::Int(8)))
-            .is_some()
-    ); // 127
-    assert!(
-        int(false, 8)
-            .implicitly_converts_to(&primitive(Primitive::Int(8)))
-            .is_none()
-    ); // 128
-    assert!(
-        int(false, 8)
-            .implicitly_converts_to(&primitive(Primitive::Int(16)))
+        address_literal
+            .implicitly_converts_to(Ty::new(&db, primitive(Primitive::Address)), &db)
             .is_some()
     );
+    for target in [
+        Primitive::AddressPayable,
+        Primitive::Uint(160),
+        Primitive::FixedBytes(20),
+        Primitive::Uint(256),
+    ] {
+        assert!(
+            address_literal
+                .implicitly_converts_to(Ty::new(&db, primitive(target)), &db)
+                .is_none(),
+            "{target:?} must not accept an address implicitly"
+        );
+    }
+    for target in [Primitive::Uint(160), Primitive::FixedBytes(20)] {
+        assert!(
+            address_literal
+                .explicitly_converts_to(Type::new(&db, primitive(target)).expect("type"), &db)
+                .is_some(),
+            "{target:?} is an explicit conversion from address"
+        );
+    }
+
+    let short = Literal::Number("0x1234".into()).ty(&db);
+    assert_eq!(short.kind(&db).display(&db), "int_const");
     assert!(
-        int(true, 7)
-            .implicitly_converts_to(&primitive(Primitive::Int(8)))
-            .is_some()
-    ); // -128
-    assert!(
-        int(true, 8)
-            .implicitly_converts_to(&primitive(Primitive::Int(8)))
-            .is_none()
-    ); // -129
-    assert!(
-        int(true, 8)
-            .implicitly_converts_to(&primitive(Primitive::Int(16)))
+        short
+            .implicitly_converts_to(Ty::new(&db, primitive(Primitive::Uint(16))), &db)
             .is_some()
     );
 }
 
+/// Width alone is not an address: a 20-byte decimal, an odd digit count and 21 bytes all stay integers.
 #[test]
-fn hex_number_literals_have_exact_width_conversions() {
-    let address_sized = LiteralKind::Int {
-        neg: false,
-        min_bits: 160,
-        exact_bytes: Some(20),
-    };
+fn only_a_written_twenty_byte_hex_literal_is_an_address() {
+    let (db, _file) = make_test_db("contract C {}");
+    for text in [
+        "1234567890123456789012345678901234567890",     // 20 bytes wide, but decimal
+        "0x123",                                        // odd hex-digit count
+        "0x5B38Da6a701c568545dCfcB03FcB875f56beddC4ff", // 21 bytes
+        "0x0",
+    ] {
+        assert!(
+            !Literal::Number(text.into()).literal_kind().is_address(),
+            "{text} is not an address"
+        );
+        assert_ne!(Literal::Number(text.into()).ty(&db).kind(&db).display(&db), "address");
+    }
     assert!(
-        address_sized
-            .implicitly_converts_to(&primitive(Primitive::Address))
-            .is_some()
-    );
-    assert!(
-        address_sized
-            .implicitly_converts_to(&primitive(Primitive::AddressPayable))
-            .is_some()
-    );
-    assert!(
-        address_sized
-            .implicitly_converts_to(&primitive(Primitive::FixedBytes(20)))
-            .is_some()
-    );
-    assert!(
-        address_sized
-            .implicitly_converts_to(&primitive(Primitive::FixedBytes(19)))
-            .is_none()
-    );
-    // Still an integer literal: uintN conversion works too.
-    assert!(
-        address_sized
-            .implicitly_converts_to(&primitive(Primitive::Uint(160)))
-            .is_some()
+        Literal::Number("0x5B38Da6a701c568545dCfcB03FcB875f56beddC4".into())
+            .literal_kind()
+            .is_address()
     );
 }
 
@@ -526,15 +378,8 @@ fn rational_literals_only_convert_when_integral() {
         min_bits: 2,
         exact_bytes: None,
     };
-    assert!(
-        integral
-            .implicitly_converts_to(&primitive(Primitive::Uint(8)))
-            .is_some()
-    );
-    assert_eq!(
-        LiteralKind::Rational.implicitly_converts_to(&primitive(Primitive::Uint(8))),
-        None
-    );
+    assert!(integral.implicitly_converts_to(&primitive(Primitive::Uint(8))).is_some());
+    assert_eq!(LiteralKind::Rational.implicitly_converts_to(&primitive(Primitive::Uint(8))), None);
 }
 
 #[test]
@@ -542,42 +387,14 @@ fn string_literals_have_literal_only_byte_conversions() {
     let literal = LiteralKind::String { utf8: true, len: 3 };
     let hex_literal = LiteralKind::Hex { len: 2 };
 
-    assert!(
-        literal
-            .implicitly_converts_to(&primitive(Primitive::String))
-            .is_some()
-    );
-    assert!(
-        literal
-            .implicitly_converts_to(&primitive(Primitive::Bytes))
-            .is_some()
-    );
-    assert!(
-        literal
-            .implicitly_converts_to(&primitive(Primitive::FixedBytes(3)))
-            .is_some()
-    );
-    assert!(
-        literal
-            .implicitly_converts_to(&primitive(Primitive::FixedBytes(2)))
-            .is_none()
-    );
-    assert!(
-        hex_literal
-            .implicitly_converts_to(&primitive(Primitive::FixedBytes(2)))
-            .is_some()
-    );
-    assert!(
-        hex_literal
-            .implicitly_converts_to(&primitive(Primitive::FixedBytes(1)))
-            .is_none()
-    );
+    assert!(literal.implicitly_converts_to(&primitive(Primitive::String)).is_some());
+    assert!(literal.implicitly_converts_to(&primitive(Primitive::Bytes)).is_some());
+    assert!(literal.implicitly_converts_to(&primitive(Primitive::FixedBytes(3))).is_some());
+    assert!(literal.implicitly_converts_to(&primitive(Primitive::FixedBytes(2))).is_none());
+    assert!(hex_literal.implicitly_converts_to(&primitive(Primitive::FixedBytes(2))).is_some());
+    assert!(hex_literal.implicitly_converts_to(&primitive(Primitive::FixedBytes(1))).is_none());
     assert_eq!(
-        LiteralKind::String {
-            utf8: false,
-            len: 3
-        }
-        .implicitly_converts_to(&primitive(Primitive::String)),
+        LiteralKind::String { utf8: false, len: 3 }.implicitly_converts_to(&primitive(Primitive::String)),
         None
     );
 }

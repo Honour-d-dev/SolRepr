@@ -8,19 +8,10 @@ use crate::salsa::HirDb;
 
 #[derive(PartialEq, Eq, Clone, Copy, Hash, Debug)]
 pub enum LiteralKind {
-    Int {
-        neg: bool,
-        min_bits: u16,
-        exact_bytes: Option<u8>,
-    },
+    Int { neg: bool, min_bits: u16, exact_bytes: Option<u8> },
     Rational,
-    String {
-        utf8: bool,
-        len: u32,
-    },
-    Hex {
-        len: u32,
-    },
+    String { utf8: bool, len: u32 },
+    Hex { len: u32 },
 }
 
 impl LiteralKind {
@@ -48,6 +39,11 @@ impl LiteralKind {
         (width <= 256).then_some(width)
     }
 
+    /// A hex literal written as 20 bytes is an address
+    pub fn is_address(&self) -> bool {
+        matches!(self, Self::Int { exact_bytes: Some(20), .. })
+    }
+
     pub fn implicitly_converts_to(&self, target: &TyKind) -> Option<u8> {
         match self {
             Self::Int {
@@ -60,40 +56,26 @@ impl LiteralKind {
                 // Zero needs no bits, and `0` is the one literal every
                 // `bytesNN` accepts; nonzero values convert only at their
                 // exact byte width.
-                TyKind::Primitive(Primitive::FixedBytes(bits))
-                    if *exact_bytes == Some(*bits) || *min_bits == 0 =>
-                {
-                    Some(1)
-                }
-                TyKind::Primitive(Primitive::Address | Primitive::AddressPayable)
-                    if *exact_bytes == Some(20) =>
-                {
-                    Some(1)
-                }
+                TyKind::Primitive(Primitive::FixedBytes(bits)) if *exact_bytes == Some(*bits) || *min_bits == 0 => Some(1),
                 _ => None,
             },
             Self::Rational => None,
             Self::String { utf8, len } => match target {
                 TyKind::Primitive(Primitive::String) if *utf8 => Some(0),
                 TyKind::Primitive(Primitive::Bytes) => Some(1),
-                TyKind::Primitive(Primitive::FixedBytes(bits)) if *len as u64 <= *bits as u64 => {
-                    Some(1)
-                }
+                TyKind::Primitive(Primitive::FixedBytes(bits)) if *len as u64 <= *bits as u64 => Some(1),
                 _ => None,
             },
             Self::Hex { len } => match target {
                 TyKind::Primitive(Primitive::Bytes) => Some(1),
-                TyKind::Primitive(Primitive::FixedBytes(bits)) if *len as u64 <= *bits as u64 => {
-                    Some(1)
-                }
+                TyKind::Primitive(Primitive::FixedBytes(bits)) if *len as u64 <= *bits as u64 => Some(1),
                 _ => None,
             },
         }
     }
 
     pub fn explicitly_converts_to(&self, target: &TyKind, db: &dyn HirDb) -> Option<u8> {
-        self.implicitly_converts_to(target)
-            .or_else(|| self.explicit_widening(target, db))
+        self.implicitly_converts_to(target).or_else(|| self.explicit_widening(target, db))
     }
 
     pub(crate) fn explicit_widening(&self, target: &TyKind, db: &dyn HirDb) -> Option<u8> {
@@ -103,26 +85,13 @@ impl LiteralKind {
         let zero = *min_bits == 0;
         match target {
             TyKind::Primitive(Primitive::AddressPayable) if zero => Some(1),
-            TyKind::Primitive(Primitive::Address)
-                if zero
-                    || (!neg && Self::int_width(*min_bits).is_some_and(|width| width <= 160)) =>
-            {
+            TyKind::Primitive(Primitive::Address) if zero || (!neg && Self::int_width(*min_bits).is_some_and(|width| width <= 160)) => {
                 Some(1)
             }
             TyKind::Primitive(Primitive::FixedBytes(_)) if zero => Some(1),
-            // An address literal reaches a contract type as an `address` does: allowed unless the
-            // contract has a payable fallback.
-            _ if self.implicitly_converts_to(&TyKind::Primitive(Primitive::Address)).is_some() => {
-                TyKind::Primitive(Primitive::Address).explicitly_converts_to(target, db)
-            }
-            
             TyKind::TypeDef(TypeDefId::Enum(id)) if !neg => {
                 let members = db.enum_data(*id).variants.len() as u128;
-                let lower = if zero {
-                    0
-                } else {
-                    1u128 << (*min_bits - 1).min(127)
-                };
+                let lower = if zero { 0 } else { 1u128 << (*min_bits - 1).min(127) };
                 (lower < members).then_some(1)
             }
             _ => None,

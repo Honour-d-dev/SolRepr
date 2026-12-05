@@ -797,6 +797,59 @@ fn a_utf8_client_reads_and_writes_byte_columns() {
     );
 }
 
+/// Semantic tokens are one delta-encoded array, and the legend they index is advertised at `initialize`.
+#[test]
+fn semantic_tokens_are_returned_for_a_real_buffer() {
+    let tree = TempTree::new("semantic_tokens");
+    let source = "contract Vault { uint256 balance; function withdraw(uint256 balance) external { balance; } }";
+    tree.write("src/T.sol", source);
+
+    let mut server = Server::start_at(tree.root.clone());
+    assert_eq!(
+        server.initialize_result["capabilities"]["semanticTokensProvider"]["legend"]["tokenTypes"][0],
+        json!("type"),
+        "the legend is part of the handshake: {:#?}",
+        server.initialize_result
+    );
+
+    let uri = Url::from_file_path(tree.root.join("src/T.sol")).expect("document uri");
+    server.open_with(&uri, source);
+    let result = server.request("textDocument/semanticTokens/full", json!({ "textDocument": { "uri": uri } }));
+
+    let data = result["data"].as_array().expect("a token array").clone();
+    assert!(!data.is_empty(), "the buffer has tokens: {result:#?}");
+    // Quintuples: deltaLine, deltaStart, length, tokenType, modifiers.
+    assert!(data.len().is_multiple_of(5), "the array is packed in quintuples: {result:#?}");
+    let mut decoded = Vec::new();
+    let (mut line, mut start) = (0u64, 0u64);
+    for quintuple in data.chunks(5) {
+        let delta_line = quintuple[0].as_u64().expect("deltaLine");
+        let delta_start = quintuple[1].as_u64().expect("deltaStart");
+        if delta_line == 0 {
+            start += delta_start;
+        } else {
+            line += delta_line;
+            start = delta_start;
+        }
+        decoded.push((line, start, quintuple[3].as_u64().expect("tokenType")));
+    }
+    // Three `balance` spellings: the state variable and the parameter differ, which is the point.
+    let balance_starts: Vec<u64> = source.match_indices("balance").map(|(at, _)| at as u64).collect();
+    let types: Vec<u64> = balance_starts
+        .iter()
+        .map(|column| {
+            decoded
+                .iter()
+                .find(|(at_line, at_start, _)| *at_line == 0 && at_start == column)
+                .map(|(_, _, token_type)| *token_type)
+                .unwrap_or_else(|| panic!("no token at column {column}: {decoded:?}"))
+        })
+        .collect();
+    assert_eq!(types.len(), 3, "three `balance` spellings");
+    assert_ne!(types[0], types[1], "a state variable and a parameter are not the same token type");
+    assert_eq!(types[1], types[2], "the parameter and its use site agree");
+}
+
 /// `shutdown` answers and `exit` ends the loop, so the server thread joins.
 #[test]
 fn shutdown_answers_and_exit_terminates() {

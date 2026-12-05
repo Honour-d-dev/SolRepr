@@ -55,7 +55,7 @@ pub struct SourceMap {
 }
 
 /// Runs `f` on the def's content store and source map; `None` for a file.
-fn with_stores<R>(db: &dyn HirDb, def: DefId, f: impl FnOnce(&SyntaxStore, &SourceMap) -> R) -> Option<R> {
+pub(crate) fn with_stores<R>(db: &dyn HirDb, def: DefId, f: impl FnOnce(&SyntaxStore, &SourceMap) -> R) -> Option<R> {
     Some(match def {
         DefId::Function(id) => {
             let body = db.body_map(BodyOwnerId::Function(id));

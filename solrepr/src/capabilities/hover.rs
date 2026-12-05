@@ -5,6 +5,7 @@ use lsp_types::{HoverContents, HoverParams, MarkupContent, MarkupKind};
 use crate::ast::{
     ContractId, EnumId, ErrorId, EventId, FunctionId, FunctionKind, InterfaceId, LibraryId, ModifierId, NodeRange, StructId, VarId,
 };
+use crate::capabilities::cursor::Cursor;
 use crate::hir::body_map::{BodyOwnerId, Local, LocalId};
 use crate::hir::builtins::ParamSchema;
 use crate::hir::exprs::{Expr, ExprId, Literal};
@@ -15,12 +16,11 @@ use crate::hir::syntax_store::semantic_at;
 use crate::hir::types::{Location, RefKind, Ty, TyKind, TyName, VariableKind, Visibility};
 use crate::ir::def_map::DefId;
 use crate::paths::NormalizedPath;
-use crate::salsa::hir_db::container_at;
 use crate::salsa::{Db, File, HirDb, RootDb};
 use crate::utilities::log_info;
 
 pub fn code_block(code: &str) -> String {
-    format!("```solidity \n\n{code}\n```")
+    format!("```solidity\n\n{code}\n```")
 }
 
 struct HoverInfo {
@@ -312,7 +312,9 @@ impl<'db> Hover<'db> {
         let doc = self.db.docs(DefId::Function(*fn_id));
         let specifiers = self.header_specifiers(*fn_id, &fn_data);
         let sig = match fn_data.kind {
-            FunctionKind::Regular => format!("function {}({params}) {specifiers}{ret_str}", fn_data.name),
+            // The `;` lets the client's grammar parse the snippet.
+            FunctionKind::Regular => format!("function {}({params}) {specifiers}{ret_str};", fn_data.name),
+            // These three only parse inside a contract body, so they stay uncoloured.
             FunctionKind::Constructor => format!("constructor({params}) {specifiers}"),
             FunctionKind::Fallback => format!("fallback({params}) {specifiers}{ret_str}"),
             FunctionKind::Receive => "receive() external payable".to_string(),
@@ -432,7 +434,7 @@ impl<'db> Hover<'db> {
             .collect::<Vec<_>>()
             .join(", ");
         let doc = self.db.docs(DefId::Event(*event_id));
-        let sig = format!("event {}({params})", event_data.name);
+        let sig = format!("event {}({params});", event_data.name);
         Ok(Self::format_with_doc(&sig, doc))
     }
 
@@ -445,7 +447,7 @@ impl<'db> Hover<'db> {
             .collect::<Vec<_>>()
             .join(", ");
         let doc = self.db.docs(DefId::Error(*error_id));
-        let sig = format!("error {}({params})", error_data.name);
+        let sig = format!("error {}({params});", error_data.name);
         Ok(Self::format_with_doc(&sig, doc))
     }
 
@@ -468,9 +470,9 @@ impl<'db> Hover<'db> {
             .collect::<Vec<_>>()
             .join(", ");
         let sig = if bases.is_empty() {
-            format!("contract {}", contract_data.name)
+            format!("contract {} {{}}", contract_data.name)
         } else {
-            format!("contract {} is {}", contract_data.name, bases)
+            format!("contract {} is {} {{}}", contract_data.name, bases)
         };
         Ok(Self::format_with_doc(&sig, doc))
     }
@@ -485,9 +487,9 @@ impl<'db> Hover<'db> {
             .collect::<Vec<_>>()
             .join(", ");
         let sig = if bases.is_empty() {
-            format!("interface {}", interface_data.name)
+            format!("interface {} {{}}", interface_data.name)
         } else {
-            format!("interface {} is {}", interface_data.name, bases)
+            format!("interface {} is {} {{}}", interface_data.name, bases)
         };
         Ok(Self::format_with_doc(&sig, doc))
     }
@@ -495,7 +497,7 @@ impl<'db> Hover<'db> {
     fn hover_library(&self, library_id: &LibraryId) -> anyhow::Result<String> {
         let library_data = self.db.library_data(*library_id);
         let doc = self.db.docs(DefId::Library(*library_id));
-        let sig = format!("library {}", library_data.name);
+        let sig = format!("library {} {{}}", library_data.name);
         Ok(Self::format_with_doc(&sig, doc))
     }
 
@@ -520,7 +522,7 @@ impl<'db> Hover<'db> {
         Some(
             HoverInfo {
                 title: "Builtin_function".into(),
-                signature: Some(format!("function {}({}){}", builtin.name(), params, ret)),
+                signature: Some(format!("function {}({}){};", builtin.name(), params, ret)),
                 documentation: Some(builtin.doc(self.db).to_string()),
                 definition_link: None,
             }
@@ -740,12 +742,10 @@ pub fn hover(db: &Db, request: Request) -> anyhow::Result<Response> {
 
     let position = params.text_document_position_params.position;
     let (file, offset) = db.convert(&path, position).context("document is not loaded")?;
-    let node = db.named_node_at(file, offset).context("No node at cursor")?;
-    let def = container_at(db, file, offset).context("no container at cursor")?;
-
-    let range = NodeRange::from(&node.node());
+    let cursor = Cursor::at(db, file, offset).context("No cursor at position")?;
     let hover = Hover { db };
-    let hover_str = hover.hover_target(&def, range)?;
+    let word = cursor.word.context("No word at cursor")?;
+    let hover_str = hover.hover_target(&cursor.container, word.range)?;
 
     let result = lsp_types::Hover {
         contents: HoverContents::Markup(MarkupContent {

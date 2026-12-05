@@ -51,14 +51,14 @@ impl NodeKind {
     pub const FUNCTION_DEFINITION: NodeKind = NodeKind(420);
     pub const INTERFACE_DEFINITION: NodeKind = NodeKind(353);
 
-    pub const ENUM_VALUE: NodeKind = NodeKind(530);
+    pub const ENUM_VALUE: NodeKind = NodeKind(531);
     pub const STRUCT_BODY: NodeKind = NodeKind(362);
     pub const CONTRACT_BODY: NodeKind = NodeKind(358);
-    pub const FUNCTION_BODY: NodeKind = NodeKind(426);
+    pub const FUNCTION_BODY: NodeKind = NodeKind(427);
     pub const STRUCT_MEMBER: NodeKind = NodeKind(361);
     pub const INHERITANCE_SPECIFIER: NodeKind = NodeKind(357);
 
-    pub const PARAMETER: NodeKind = NodeKind(456);
+    pub const PARAMETER: NodeKind = NodeKind(457);
     pub const ERROR_PARAMETER: NodeKind = NodeKind(352);
     pub const EVENT_PARAMETER: NodeKind = NodeKind(367);
     pub const VAR_DECLARATION: NodeKind = NodeKind(398);
@@ -77,52 +77,59 @@ impl NodeKind {
     pub const EXPRESSION_STATEMENT: NodeKind = NodeKind(400);
     pub const VAR_DECLARATION_STATEMENT: NodeKind = NodeKind(397);
 
-    pub const TYPE_NAME: NodeKind = NodeKind(450);
+    pub const TYPE_NAME: NodeKind = NodeKind(451);
+    pub const ARRAY_TYPE: NodeKind = NodeKind(452);
+    pub const FUNCTION_TYPE: NodeKind = NodeKind(453);
+    pub const MAPPING_TYPE: NodeKind = NodeKind(461);
     pub const VISIBILITY: NodeKind = NodeKind(413);
-    pub const TYPE_ALIAS: NodeKind = NodeKind(533);
+    pub const TYPE_ALIAS: NodeKind = NodeKind(534);
     pub const USING_ALIAS: NodeKind = NodeKind(370);
-    pub const PRIMITIVE_TYPE: NodeKind = NodeKind(462);
+    pub const PRIMITIVE_TYPE: NodeKind = NodeKind(463);
     pub const ANY_SOURCE_TYPE: NodeKind = NodeKind(371);
-    pub const RETURN_PARAMETER: NodeKind = NodeKind(455);
+    pub const RETURN_PARAMETER: NodeKind = NodeKind(456);
     pub const STATE_MUTABILITY: NodeKind = NodeKind(414);
     pub const VIRTUAL: NodeKind = NodeKind(178);
     pub const OVERRIDE_SPECIFIER: NodeKind = NodeKind(416);
     pub const RETURN_DEFINITION: NodeKind = NodeKind(421);
-    pub const USER_DEFINED_TYPE: NodeKind = NodeKind(458);
+    pub const USER_DEFINED_TYPE: NodeKind = NodeKind(459);
+    pub const IDENTIFIER_PATH: NodeKind = NodeKind(460);
     pub const USER_DEFINED_TYPE_DEFINITION: NodeKind = NodeKind(348);
 
-    pub const EXPRESSION: NodeKind = NodeKind(427);
-    pub const ARRAY_ACCESS: NodeKind = NodeKind(440);
-    pub const SLICE_ACCESS: NodeKind = NodeKind(441);
-    pub const INLINE_ARRAY_EXPRESSION: NodeKind = NodeKind(433);
+    pub const EXPRESSION: NodeKind = NodeKind(428);
+    pub const ARRAY_ACCESS: NodeKind = NodeKind(441);
+    pub const SLICE_ACCESS: NodeKind = NodeKind(442);
+    pub const INLINE_ARRAY_EXPRESSION: NodeKind = NodeKind(435);
     pub const CALL_ARGUMENT: NodeKind = NodeKind(424);
-    pub const CALL_STRUCT_ARGUMENT: NodeKind = NodeKind(425);
+    pub const CALL_STRUCT_ARGUMENTS: NodeKind = NodeKind(425);
+    pub const CALL_STRUCT_ARGUMENT: NodeKind = NodeKind(426);
     pub const EMIT_STATEMENT: NodeKind = NodeKind(411);
-    pub const CALL_EXPRESSION: NodeKind = NodeKind(447);
-    pub const CALL_OPTIONS: NodeKind = NodeKind(442);
-    pub const NAMED_ARGUMENT: NodeKind = NodeKind(443);
-    pub const REVERT_ARGUMENTS: NodeKind = NodeKind(532);
-    pub const TUPLE_EXPRESSION: NodeKind = NodeKind(432);
+    pub const CALL_EXPRESSION: NodeKind = NodeKind(448);
+    pub const CALL_OPTIONS: NodeKind = NodeKind(443);
+    pub const NAMED_ARGUMENT: NodeKind = NodeKind(444);
+    pub const REVERT_ARGUMENTS: NodeKind = NodeKind(533);
+    pub const TUPLE_EXPRESSION: NodeKind = NodeKind(434);
     pub const REVERT_STATEMENT: NodeKind = NodeKind(407);
-    pub const MEMBER_EXPRESSION: NodeKind = NodeKind(438);
-    pub const INCOMPLETE_MEMBER_EXPRESSION: NodeKind = NodeKind(439);
-    pub const MISSING_MEMBER_PROPERTY: NodeKind = NodeKind(531);
-    pub const BINARY_EXPRESSION: NodeKind = NodeKind(434);
-    pub const UNARY_EXPRESSION: NodeKind = NodeKind(435);
-    pub const UPDATE_EXPRESSION: NodeKind = NodeKind(436);
-    pub const TERNARY_EXPRESSION: NodeKind = NodeKind(430);
-    pub const ASSIGNMENT_EXPRESSION: NodeKind = NodeKind(445);
-    pub const AUGMENTED_ASSIGNMENT_EXPRESSION: NodeKind = NodeKind(446);
+    pub const MEMBER_EXPRESSION: NodeKind = NodeKind(439);
+    pub const INCOMPLETE_MEMBER_EXPRESSION: NodeKind = NodeKind(440);
+    pub const MISSING_MEMBER_PROPERTY: NodeKind = NodeKind(532);
+    pub const BINARY_EXPRESSION: NodeKind = NodeKind(436);
+    pub const UNARY_EXPRESSION: NodeKind = NodeKind(437);
+    pub const UPDATE_EXPRESSION: NodeKind = NodeKind(438);
+    pub const TERNARY_EXPRESSION: NodeKind = NodeKind(432);
+    pub const ASSIGNMENT_EXPRESSION: NodeKind = NodeKind(446);
+    pub const AUGMENTED_ASSIGNMENT_EXPRESSION: NodeKind = NodeKind(447);
     pub const MODIFIER_INVOCATION: NodeKind = NodeKind(422);
-    pub const TYPECAST_EXPRESSION: NodeKind = NodeKind(429);
-    pub const META_TYPE_EXPRESSION: NodeKind = NodeKind(449);
-    pub const PAYABLE_CONVERSION_EXPRESSION: NodeKind = NodeKind(448);
-    pub const NEW_EXPRESSION: NodeKind = NodeKind(431);
+    pub const TYPECAST_EXPRESSION: NodeKind = NodeKind(431);
+    pub const META_TYPE_EXPRESSION: NodeKind = NodeKind(450);
+    pub const PAYABLE_CONVERSION_EXPRESSION: NodeKind = NodeKind(449);
+    pub const NEW_EXPRESSION: NodeKind = NodeKind(433);
 
-    pub const STRING_LITERAL: NodeKind = NodeKind(470);
-    pub const NUMBER_LITERAL: NodeKind = NodeKind(471);
-    pub const BOOLEAN_LITERAL: NodeKind = NodeKind(477);
-    pub const HEX_STRING_LITERAL: NodeKind = NodeKind(478);
+    pub const STRING_LITERAL: NodeKind = NodeKind(471);
+    pub const STRING: NodeKind = NodeKind(483);
+    pub const UNICODE_STRING_LITERAL: NodeKind = NodeKind(482);
+    pub const NUMBER_LITERAL: NodeKind = NodeKind(472);
+    pub const BOOLEAN_LITERAL: NodeKind = NodeKind(478);
+    pub const HEX_STRING_LITERAL: NodeKind = NodeKind(479);
 
     //     UN-NAMED NODES
     pub const AS: NodeKind = NodeKind(21);
@@ -193,7 +200,7 @@ impl PartialEq<FieldKind> for u16 {
 impl FieldKind {
     // Thin wrapper around TS field IDs from `enum ts_field_identifiers`
     pub const ALIAS: FieldKind = FieldKind(1);
-    // pub const ANCESTOR: FieldKind = FieldKind(2);
+    pub const ANCESTOR: FieldKind = FieldKind(2);
     // pub const ANCESTOR_ARGUMENTS: FieldKind = FieldKind(3);
     // pub const ARGUMENT: FieldKind = FieldKind(4);
     // pub const ATTEMPT: FieldKind = FieldKind(5);
@@ -227,5 +234,4 @@ impl FieldKind {
     pub const VALUE_TYPE: FieldKind = FieldKind(33);
     pub const VERSION_CONSTRAINT: FieldKind = FieldKind(34);
     pub const VISIBILITY: FieldKind = FieldKind(35);
-
 }

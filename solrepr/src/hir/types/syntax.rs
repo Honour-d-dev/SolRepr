@@ -2,7 +2,7 @@ use la_arena::{Arena, Idx};
 use tree_sitter::Node;
 
 use crate::ast::kinds::{FieldKind, NodeKind};
-use crate::hir::exprs::{ExprBuilder, ExprId, Name, TypeShape};
+use crate::hir::exprs::{ExprBuilder, ExprId, Name};
 use crate::hir::types::func::Fn;
 use crate::hir::types::primitive::Primitive;
 
@@ -32,25 +32,11 @@ impl TyName {
                 }
             }
             TyName::Mapping { key, value } => {
-                format!(
-                    "mapping({} => {})",
-                    arena[*key].to_string(arena),
-                    arena[*value].to_string(arena)
-                )
+                format!("mapping({} => {})", arena[*key].to_string(arena), arena[*value].to_string(arena))
             }
             TyName::Fn(f) => {
-                let params = f
-                    .params
-                    .iter()
-                    .map(|&p| arena[p].to_string(arena))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let ret = f
-                    .returns
-                    .iter()
-                    .map(|&r| arena[r].to_string(arena))
-                    .collect::<Vec<_>>()
-                    .join(", ");
+                let params = f.params.iter().map(|&p| arena[p].to_string(arena)).collect::<Vec<_>>().join(", ");
+                let ret = f.returns.iter().map(|&r| arena[r].to_string(arena)).collect::<Vec<_>>().join(", ");
                 let mut s = format!("function({}) {}", params, f.visibility.as_str());
                 if f.mutability != Mutability::NonPayable {
                     s.push(' ');
@@ -166,7 +152,6 @@ impl Mutability {
     }
 }
 
-
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum VariableKind {
     #[default]
@@ -257,70 +242,52 @@ pub trait TypeBuilder: ExprBuilder {
                 let ty = Primitive::parse(type_str);
                 Some(self.alloc_type(TyName::Primitive(ty), node))
             }
-            NodeKind::USER_DEFINED_TYPE => {
+            // A type name wraps an `identifier_path`; an `override(A.B)` target is the path itself.
+            NodeKind::USER_DEFINED_TYPE | NodeKind::IDENTIFIER_PATH => {
+                let path = match node.kind_id().into() {
+                    NodeKind::IDENTIFIER_PATH => node,
+                    _ => node.named_child(0)?,
+                };
                 let mut base = None;
-                for ident in node.named_children(&mut node.walk()) {
-                    if ident.kind_id() == NodeKind::IDENTIFIER {
-                        let name: Name =
-                            self.root().text_by_range(ident.byte_range()).trim().into();
-                        base = Some(self.alloc_type(TyName::UserDefined { base, name }, ident));
-                    }
+                for ident in path
+                    .named_children(&mut path.walk())
+                    .filter(|child| child.kind_id() == NodeKind::IDENTIFIER)
+                {
+                    let name: Name = self.root().text_by_range(ident.byte_range()).trim().into();
+                    base = Some(self.alloc_type(TyName::UserDefined { base, name }, ident));
                 }
                 base
             }
-            NodeKind::TYPE_NAME => {
-                match self.type_shape(node) {
-                    TypeShape::Function => Some(self.lower_fn_type(node)),
-                    TypeShape::Mapping => {
-                        let key = node
-                            .child_by_field_id(FieldKind::KEY_TYPE.into())
-                            .and_then(|k| self.lower_type(k));
-
-                        let value = node
-                            .child_by_field_id(FieldKind::VALUE_TYPE.into())
-                            .and_then(|v| self.lower_type(v));
-
-                        if let (Some(key), Some(value)) = (key, value) {
-                            return Some(self.alloc_type(TyName::Mapping { key, value }, node));
-                        }
-                        None
-                    }
-                    TypeShape::Array => {
-                        let mut base = None;
-                        let mut size = None;
-
-                        for child in node.named_children(&mut node.walk()) {
-                            match child.kind_id().into() {
-                                NodeKind::TYPE_NAME => {
-                                    base = self.lower_type(child);
-                                }
-                                NodeKind::EXPRESSION => {
-                                    size = self.lower_expr(child);
-                                }
-                                _ => {}
-                            }
-                        }
-
-                        if let Some(ty) = base {
-                            return Some(self.alloc_type(TyName::Array { ty, size }, node));
-                        }
-                        None
-                    }
-                    TypeShape::Basic => {
-                        for child in node.named_children(&mut node.walk()) {
-                            //Fix: we return on the first match. can there be more??
-                            if matches!(
-                                child.kind_id().into(),
-                                NodeKind::PRIMITIVE_TYPE
-                                    | NodeKind::USER_DEFINED_TYPE
-                                    | NodeKind::TYPE_NAME
-                            ) {
-                                return self.lower_type(child);
-                            }
-                        }
-                        None
+            NodeKind::MAPPING_TYPE => {
+                let key = node.child_by_field_id(FieldKind::KEY_TYPE.into()).and_then(|k| self.lower_type(k));
+                let value = node
+                    .child_by_field_id(FieldKind::VALUE_TYPE.into())
+                    .and_then(|v| self.lower_type(v));
+                if let (Some(key), Some(value)) = (key, value) {
+                    return Some(self.alloc_type(TyName::Mapping { key, value }, node));
+                }
+                None
+            }
+            NodeKind::ARRAY_TYPE => {
+                let mut base = None;
+                let mut size = None;
+                for child in node.named_children(&mut node.walk()) {
+                    match child.kind_id().into() {
+                        NodeKind::TYPE_NAME => base = self.lower_type(child),
+                        NodeKind::EXPRESSION => size = self.lower_expr(child),
+                        _ => {}
                     }
                 }
+                if let Some(ty) = base {
+                    return Some(self.alloc_type(TyName::Array { ty, size }, node));
+                }
+                None
+            }
+            NodeKind::FUNCTION_TYPE => Some(self.lower_fn_type(node)),
+            // A `type_name` wraps exactly one of the type nodes above.
+            NodeKind::TYPE_NAME => {
+                let mut cursor = node.walk();
+                node.named_children(&mut cursor).next().and_then(|inner| self.lower_type(inner))
             }
             _ => None,
         }
@@ -338,9 +305,7 @@ pub trait TypeBuilder: ExprBuilder {
                     for part in child.children(&mut child.walk()) {
                         match part.kind_id().into() {
                             NodeKind::MEMORY => location = Some(Location::Memory),
-                            NodeKind::STORAGE => {
-                                location = Some(Location::Storage(RefKind::Pointer))
-                            }
+                            NodeKind::STORAGE => location = Some(Location::Storage(RefKind::Pointer)),
                             NodeKind::CALLDATA => location = Some(Location::Calldata),
                             _ => {}
                         }
@@ -349,9 +314,7 @@ pub trait TypeBuilder: ExprBuilder {
                         && let Some(ty) = self.lower_type(param_ty)
                     {
                         let ty = match location {
-                            Some(loc) => {
-                                self.alloc_type(TyName::Located { ty, loc }, child)
-                            }
+                            Some(loc) => self.alloc_type(TyName::Located { ty, loc }, child),
                             None => ty,
                         };
                         if matches!(kind, NodeKind::PARAMETER) {
@@ -380,4 +343,3 @@ pub trait TypeBuilder: ExprBuilder {
         self.alloc_type(TyName::Fn(fn_ty), node)
     }
 }
-

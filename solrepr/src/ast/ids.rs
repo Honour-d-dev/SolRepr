@@ -25,7 +25,7 @@ pub struct ErasedAstId {
 
 impl ErasedAstId {
     const NO_PARENT: u16 = 0;
-    const MAX_NODES: usize = u16::MAX as usize;//65535 is generous enough
+    const MAX_NODES: usize = u16::MAX as usize; //65535 is generous enough
 }
 
 // Both halves are `u16`, so the whole id must stay at 4 bytes — it is copied into
@@ -59,10 +59,7 @@ impl<N> AstId<N> {
         self.raw
     }
     pub fn from_erased(raw: ErasedAstId) -> Self {
-        Self {
-            raw,
-            _ty: PhantomData,
-        }
+        Self { raw, _ty: PhantomData }
     }
     pub fn upcast<M: ToAstNode>(self) -> AstId<M> {
         AstId::from_erased(self.raw)
@@ -99,10 +96,7 @@ pub fn is_supported_node(node: &Node<'_>) -> bool {
 /// around its  members, so neither is a level of its own: their
 /// children attach to the nearest enclosing node that has an id.
 fn is_transparent(node: &Node<'_>) -> bool {
-    matches!(
-        NodeKind::from(node.kind_id()),
-        NodeKind::SOURCE_FILE | NodeKind::CONTRACT_BODY
-    )
+    matches!(NodeKind::from(node.kind_id()), NodeKind::SOURCE_FILE | NodeKind::CONTRACT_BODY)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -129,7 +123,6 @@ impl AstIdMap {
         queue.push_back((root.node(), None));
 
         while let Some((node, parent)) = queue.pop_front() {
-            
             let parent = if is_transparent(&node) {
                 parent
             } else {
@@ -146,18 +139,12 @@ impl AstIdMap {
                 Some(id)
             };
 
-            for child in node.named_children(&mut node.walk())
-                .filter(is_supported_node)
-            {
+            for child in node.named_children(&mut node.walk()).filter(is_supported_node) {
                 queue.push_back((child, parent));
             }
         }
 
-        Self {
-            ptr_to_id,
-            id_to_ptr,
-        }
-        .shrink_to_fit()
+        Self { ptr_to_id, id_to_ptr }.shrink_to_fit()
     }
 
     fn shrink_to_fit(mut self) -> Self {
@@ -166,11 +153,7 @@ impl AstIdMap {
         self
     }
 
-    fn generate_id(
-        parent: Option<ErasedAstId>,
-        index: usize,
-        parent_map: &mut FxHashMap<usize, usize>,
-    ) -> ErasedAstId {
+    fn generate_id(parent: Option<ErasedAstId>, index: usize, parent_map: &mut FxHashMap<usize, usize>) -> ErasedAstId {
         let Some(parent) = parent else {
             return ErasedAstId {
                 id: index as u16,
@@ -191,9 +174,7 @@ impl AstIdMap {
     }
 
     fn id_of_ptr<N: ToAstNode>(&self, ptr: NodePtr) -> Option<AstId<N>> {
-        N::can_cast(ptr.kind)
-            .then(|| self.erased_id(ptr).map(AstId::from_erased))
-            .flatten()
+        N::can_cast(ptr.kind).then(|| self.erased_id(ptr).map(AstId::from_erased)).flatten()
     }
 
     pub fn id_of_node<N: ToAstNode>(&self, n: Node<'_>) -> Option<AstId<N>> {
@@ -263,8 +244,8 @@ impl From<NodeRange> for ByteRange {
 /// A light-weight repr of a node with kind info
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct NodePtr {
-    kind: NodeKind,
-    range: NodeRange,
+    pub kind: NodeKind,
+    pub range: NodeRange,
 }
 
 impl NodePtr {
@@ -285,8 +266,7 @@ impl NodePtr {
     }
 
     pub fn to_node(self, root: &AstNode) -> Option<AstNode> {
-        root.child_node(self.range)
-            .filter(|a| a.node().kind_id() == self.kind)
+        root.child_node(self.range).filter(|a| a.node().kind_id() == self.kind)
     }
 
     //Note: we can also go from ptr to typed ast::item

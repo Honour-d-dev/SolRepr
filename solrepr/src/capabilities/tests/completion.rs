@@ -1,11 +1,11 @@
 use crate::capabilities::completion::*;
+use crate::capabilities::cursor::Cursor;
 use crate::hir::body_map::BodyOwnerId;
 use crate::hir::exprs::Expr;
 use crate::hir::resolver::Resolver;
 use crate::hir::tests::helper::*;
 use crate::ir::def_map::DefId;
 use crate::paths::NormalizedPath;
-use crate::salsa::hir_db::container_at;
 use crate::salsa::{Db, File, HirDb, RootDb};
 use crate::workspace::{LoadedFile, Remapping};
 use lsp_types::{CompletionItem as LspCompletionItem, CompletionTextEdit, CompletionTriggerKind};
@@ -44,15 +44,19 @@ fn path(relative: &str) -> camino::Utf8PathBuf {
     root().join(relative)
 }
 
+fn cursor(db: &Db, file: File, offset: u32) -> Cursor {
+    Cursor::at(db, file, offset).expect("cursor")
+}
+
 /// Drive the dot-completion path the way `completion()` does, using a
 /// literal marker string to locate the cursor.
 fn dot_labels(db: &Db, file: File, marker: &str) -> Vec<String> {
     let text = db.text(file);
     let offset = (text.find(marker).expect("marker") + marker.len()) as u32;
-    let node = db.named_node_at(file, offset).expect("node at marker");
-    let container = container_at(db, file, offset).unwrap();
+    let cursor = cursor(db, file, offset);
+    let container = cursor.container;
     let resolver = Resolver::build(db, container);
-    let kind = detect_ctx(&node, offset, CompletionTriggerKind::INVOKED, None).expect("container");
+    let kind = detect_ctx(&cursor, CompletionTriggerKind::INVOKED, None).expect("container");
     let CompletionContextKind::DotAccess { receiver, filter } = kind else {
         panic!("expected dot access at {marker:?}");
     };
@@ -128,10 +132,10 @@ fn dot_completion_elides_the_bound_receiver_parameter() {
     let (db, file) = make_test_db(FIXTURE);
     let text = db.text(file);
     let offset = (text.find("alpha.").expect("marker") + "alpha.".len()) as u32;
-    let node = db.named_node_at(file, offset).expect("node at marker");
-    let container = container_at(&db, file, offset).unwrap();
+    let cursor = cursor(&db, file, offset);
+    let container = cursor.container;
     let resolver = Resolver::build(&db, container);
-    let kind = detect_ctx(&node, offset, CompletionTriggerKind::INVOKED, None).expect("container");
+    let kind = detect_ctx(&cursor, CompletionTriggerKind::INVOKED, None).expect("container");
     let CompletionContextKind::DotAccess { receiver, filter } = kind else {
         panic!("expected dot access");
     };
@@ -172,10 +176,10 @@ fn dot_labels_at_cursor(marked: &str) -> Vec<String> {
     let offset = marked.find('|').expect("cursor marker") as u32;
     let source = marked.replace('|', "");
     let (db, file) = make_test_db(&source);
-    let node = db.named_node_at(file, offset).expect("node at cursor");
-    let container = container_at(&db, file, offset).expect("container");
+    let cursor = cursor(&db, file, offset);
+    let container = cursor.container;
     let resolver = Resolver::build(&db, container);
-    let kind = detect_ctx(&node, offset, CompletionTriggerKind::INVOKED, None).expect("a context");
+    let kind = detect_ctx(&cursor, CompletionTriggerKind::INVOKED, None).expect("a context");
     assert!(
         matches!(&kind, CompletionContextKind::DotAccess { .. }),
         "expected dot access at the cursor, got {kind:?}"
@@ -224,6 +228,55 @@ fn a_partial_prefix_after_a_dot_completes_the_receiver_members() {
         assert!(
             !labels.iter().any(|label| label.starts_with("f(")),
             "a type slot filters out the function: {labels:?}"
+        );
+    }
+}
+
+/// Recovery stretches `x.` past the dot, and solc treats a comment as whitespace.
+#[test]
+fn a_comment_between_the_receiver_and_the_dot_is_transparent() {
+    for marked in [
+        "contract C { function h(address who) external { who /* some text */ .| } }",
+        "contract C {\n    function h(address who) external {\n        who // some text\n            .|\n    }\n}",
+        "contract C { function h(address who) external { who/*c*/.| } }",
+    ] {
+        let labels = dot_labels_at_cursor(marked);
+        assert_offered(&labels, &["balance", "code"]);
+    }
+}
+
+#[test]
+fn an_unterminated_statement_still_completes_the_receiver() {
+    for marked in [
+        "// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.30;
+
+import * as ns from \"./Base.sol\";
+
+contract X is ns.D {
+    function h(address who) external returns (ns.D) {
+        (bool ok, bytes memory data) = who.|
+        return ns.D(who);
+    }
+}
+",
+        "// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.30;
+
+import * as ns from \"./Base.sol\";
+
+contract X is ns.D {
+    function h(address who) external returns (ns.D) {
+        (bool ok, bytes memory data) = who.ca|
+        return ns.D(who);
+    }
+}
+",
+    ] {
+        let labels = dot_labels_at_cursor(marked);
+        assert!(
+            labels.iter().any(|label| label == "balance"),
+            "the receiver's members are offered before the statement is terminated: {labels:?}"
         );
     }
 }
@@ -293,10 +346,10 @@ fn a_dotted_base_keeps_the_contracts_it_offers() {
     let main = db.file(path("src/Main.sol")).expect("Main.sol is loaded");
     let source = db.text(main);
     let offset = (source.find("M.").expect("the base list") + 2) as u32;
-    let node = db.named_node_at(main, offset).expect("node at cursor");
-    let container = container_at(&db, main, offset).expect("container");
+    let cursor = cursor(&db, main, offset);
+    let container = cursor.container;
     let resolver = Resolver::build(&db, container);
-    let kind = detect_ctx(&node, offset, CompletionTriggerKind::INVOKED, None).expect("a context");
+    let kind = detect_ctx(&cursor, CompletionTriggerKind::INVOKED, None).expect("a context");
     let CompletionContextKind::DotAccess { receiver, filter } = kind else {
         panic!("expected dot access, got {kind:?}");
     };
@@ -306,6 +359,52 @@ fn a_dotted_base_keeps_the_contracts_it_offers() {
         .collect();
     assert!(labels.iter().any(|l| l == "Base"), "the contract is inheritable: {labels:?}");
     assert!(!labels.iter().any(|l| l == "NotBase"), "a struct is not inheritable: {labels:?}");
+}
+
+/// A namespace is not inheritable, but `is M.Base` is, so the alias must be offered.
+#[test]
+fn a_bare_base_list_offers_a_namespace_alias() {
+    let db = db_with(&[
+        ("src/Base.sol", "contract Base {} struct NotBase { uint a; }"),
+        ("src/Main.sol", "import * as M from \"./Base.sol\"; contract D is /*here*/ {}"),
+    ]);
+    let main = db.file(path("src/Main.sol")).expect("Main.sol is loaded");
+    let labels = labels_at(&db, main, "/*here*/");
+    assert_offered(&labels, &["M"]);
+    assert_absent(&labels, &["Base", "NotBase"]);
+}
+
+/// A dangling path is not an item, so the receiver is read from the text.
+#[test]
+fn a_dangling_namespace_path_offers_its_types() {
+    let db = db_with(&[
+        ("src/Base.sol", "contract D {} struct Pair { uint a; }"),
+        (
+            "src/User.sol",
+            "import * as ns from \"./Base.sol\";\ncontract Y {\n    ns.D private d;\n    ns.\n}\n",
+        ),
+    ]);
+    let user = db.file(path("src/User.sol")).expect("User.sol is loaded");
+    let source = db.text(user);
+    let offset = (source.rfind("ns.").expect("the dangling path") + 3) as u32;
+    let labels = dot_labels_at(&db, user, offset);
+    assert_offered(&labels, &["D", "Pair"]);
+    assert_absent(&labels, &["uint256", "msg"]);
+}
+
+/// One segment further: a declaration slot keeps only the type-level members.
+#[test]
+fn a_dangling_qualified_type_offers_its_nested_types() {
+    let db = db_with(&[
+        ("src/Base.sol", "contract D { enum E { A } function f() public pure {} }"),
+        ("src/User.sol", "import * as ns from \"./Base.sol\";\ncontract Y {\n    ns.D.\n}\n"),
+    ]);
+    let user = db.file(path("src/User.sol")).expect("User.sol is loaded");
+    let source = db.text(user);
+    let offset = (source.rfind("ns.D.").expect("the dangling path") + 5) as u32;
+    let labels = dot_labels_at(&db, user, offset);
+    assert_offered(&labels, &["E"]);
+    assert_absent(&labels, &["f"]);
 }
 
 /// The receiver is read from the text before the cursor, so it must not fire
@@ -319,10 +418,10 @@ fn an_incomplete_declaration_is_not_a_member_access() {
         let offset = marked.find('|').expect("cursor marker") as u32;
         let source = marked.replace('|', "");
         let (db, file) = make_test_db(&source);
-        let node = db.named_node_at(file, offset).expect("node at cursor");
+        let cursor = cursor(&db, file, offset);
         assert!(
             !matches!(
-                detect_ctx(&node, offset, CompletionTriggerKind::INVOKED, None),
+                detect_ctx(&cursor, CompletionTriggerKind::INVOKED, None),
                 Some(CompletionContextKind::DotAccess { .. })
             ),
             "`{}` has no dot to complete on",
@@ -373,7 +472,7 @@ fn bare_completion_lists_accessible_inherited_members() {
     );
     let text = db.text(file);
     let offset = (text.find("marker").expect("marker") + "marker".len()) as u32;
-    let container = container_at(&db, file, offset).unwrap();
+    let container = cursor(&db, file, offset).container;
     let resolver = Resolver::build(&db, container);
     let labels: Vec<String> = complete_expr(&db, &resolver, container, offset, CompletionFilter::EXPR)
         .into_iter()
@@ -414,9 +513,9 @@ fn bare_completion_filters_by_visibility_in_the_own_contract() {
 fn group_items(db: &Db, file: File, marker: &str) -> Vec<LspCompletionItem> {
     let text = db.text(file);
     let offset = (text.find(marker).expect("marker") + marker.len()) as u32;
-    let node = db.named_node_at(file, offset).expect("node at marker");
-    let container = container_at(db, file, offset).unwrap();
-    match detect_ctx(&node, offset, CompletionTriggerKind::INVOKED, None).expect("a braced group at the marker") {
+    let cursor = cursor(db, file, offset);
+    let container = cursor.container;
+    match detect_ctx(&cursor, CompletionTriggerKind::INVOKED, None).expect("a braced group at the marker") {
         CompletionContextKind::BracedGroup {
             kind,
             callee_node,
@@ -435,9 +534,8 @@ fn group_labels(db: &Db, file: File, marker: &str) -> Vec<String> {
 fn is_group_key(db: &Db, file: File, marker: &str) -> bool {
     let text = db.text(file);
     let offset = (text.find(marker).expect("marker") + marker.len()) as u32;
-    let node = db.named_node_at(file, offset).expect("node at marker");
     matches!(
-        detect_ctx(&node, offset, CompletionTriggerKind::INVOKED, None),
+        detect_ctx(&cursor(db, file, offset), CompletionTriggerKind::INVOKED, None),
         Some(CompletionContextKind::BracedGroup { .. })
     )
 }
@@ -811,7 +909,7 @@ fn local_completion_separates_its_type_hint() {
     let text = db.text(file);
     let marker = "/*here*/";
     let offset = (text.find(marker).expect("marker") + marker.len()) as u32;
-    let container = container_at(&db, file, offset).expect("container");
+    let container = cursor(&db, file, offset).container;
     let resolver = Resolver::build(&db, container);
     let item = complete_expr(&db, &resolver, container, offset, CompletionFilter::EXPR)
         .into_iter()
@@ -864,10 +962,10 @@ const CONTEXT_FIXTURE: &str = r#"
 fn items_at(db: &Db, file: File, marker: &str) -> Vec<LspCompletionItem> {
     let text = db.text(file);
     let offset = text.find(marker).expect("marker") as u32;
-    let named = db.named_node_at(file, offset).expect("node at marker");
-    let container = container_at(db, file, offset).expect("container");
+    let cursor = cursor(db, file, offset);
+    let container = cursor.container;
     let resolver = Resolver::build(db, container);
-    let Some(kind) = detect_ctx(&named, offset, CompletionTriggerKind::INVOKED, None) else {
+    let Some(kind) = detect_ctx(&cursor, CompletionTriggerKind::INVOKED, None) else {
         return Vec::new();
     };
     complete_at(db, &resolver, container, offset, kind)
@@ -875,6 +973,20 @@ fn items_at(db: &Db, file: File, marker: &str) -> Vec<LspCompletionItem> {
 
 fn labels_at(db: &Db, file: File, marker: &str) -> Vec<String> {
     items_at(db, file, marker).into_iter().map(|item| item.label).collect()
+}
+
+/// Dot completion at a byte offset, for the two-file workspaces a namespace needs.
+fn dot_labels_at(db: &Db, file: File, offset: u32) -> Vec<String> {
+    let cursor = cursor(db, file, offset);
+    let container = cursor.container;
+    let resolver = Resolver::build(db, container);
+    let Some(CompletionContextKind::DotAccess { receiver, filter }) = detect_ctx(&cursor, CompletionTriggerKind::INVOKED, None) else {
+        return Vec::new();
+    };
+    complete_dot(db, &resolver, container, receiver, filter)
+        .into_iter()
+        .map(|item| item.label)
+        .collect()
 }
 
 fn assert_offered(labels: &[String], expected: &[&str]) {
@@ -1324,10 +1436,10 @@ fn a_dot_in_an_import_path_is_not_a_member_access() {
     let (db, file) = import_path_db("import \"./Dep.\";\ncontract C {}\n");
     let text = db.text(file);
     let offset = (text.find("Dep.").expect("the typed path segment") + "Dep.".len()) as u32;
-    let node = db.named_node_at(file, offset).expect("node at cursor");
+    let cursor = cursor(&db, file, offset);
     for kind in [
-        detect_ctx(&node, offset, CompletionTriggerKind::TRIGGER_CHARACTER, Some(".")),
-        detect_ctx(&node, offset, CompletionTriggerKind::INVOKED, None),
+        detect_ctx(&cursor, CompletionTriggerKind::TRIGGER_CHARACTER, Some(".")),
+        detect_ctx(&cursor, CompletionTriggerKind::INVOKED, None),
     ] {
         assert!(
             matches!(kind, Some(CompletionContextKind::ImportPath { .. })),
@@ -1336,23 +1448,40 @@ fn a_dot_in_an_import_path_is_not_a_member_access() {
     }
 }
 
-/// A numeric literal's dot is not a member access either: the receiver text
-/// must start with an identifier character, not a digit.
+/// An address literal is an `address`, so it completes address members and any `using`.
 #[test]
-fn a_numeric_dot_is_not_a_member_access() {
-    let (db, file) = make_test_db("pragma solidity 0.8.;\ncontract C {}\n");
+fn an_address_literal_completes_like_an_address() {
+    let (db, file) = make_test_db(
+        r#"
+        library Send { function twice(address a) internal pure returns (address) { return a; } }
+        contract C {
+            using Send for address;
+            function f() external view {
+                0x5B38Da6a701c568545dCfcB03FcB875f56beddC4.
+            }
+        }
+        "#,
+    );
+    let labels = dot_labels(&db, file, "0x5B38Da6a701c568545dCfcB03FcB875f56beddC4.");
+    assert_offered(&labels, &["balance", "code", "twice"]);
+}
+
+#[test]
+fn a_numeric_dot_offers_no_members() {
+    let (db, file) = make_test_db("contract C { function f() external { uint x = 5.\n } }");
     let text = db.text(file);
-    let offset = (text.find("0.8.").expect("the version digits") + "0.8.".len()) as u32;
-    let node = db.named_node_at(file, offset).expect("node at cursor");
-    for kind in [
-        detect_ctx(&node, offset, CompletionTriggerKind::TRIGGER_CHARACTER, Some(".")),
-        detect_ctx(&node, offset, CompletionTriggerKind::INVOKED, None),
-    ] {
-        assert!(
-            !matches!(kind, Some(CompletionContextKind::DotAccess { .. })),
-            "a numeric prefix must not be a dot-access receiver"
-        );
-    }
+    let offset = (text.find("5.").expect("the literal") + 2) as u32;
+    let cursor = cursor(&db, file, offset);
+    let container = cursor.container;
+    let resolver = Resolver::build(&db, container);
+    let kind = detect_ctx(&cursor, CompletionTriggerKind::INVOKED, None).expect("a dot context");
+    let labels: Vec<String> = complete_at(&db, &resolver, container, offset, kind)
+        .into_iter()
+        .map(|item| item.label)
+        .collect();
+
+    assert_eq!(cursor.receiver().map(|r| &text[r.start as usize..r.end as usize]), Some("5"));
+    assert!(labels.is_empty(), "{labels:?}");
 }
 
 /// An imported declaration's byte range means nothing in the importing file:
@@ -1509,15 +1638,13 @@ fn item_list_snippets_respect_the_container_kind() {
 fn context_at(db: &Db, file: File, marker: &str) -> Option<CompletionContextKind> {
     let text = db.text(file);
     let offset = text.find(marker).expect("marker") as u32;
-    let node = db.named_node_at(file, offset).expect("node at marker");
-    detect_ctx(&node, offset, CompletionTriggerKind::INVOKED, None)
+    detect_ctx(&cursor(db, file, offset), CompletionTriggerKind::INVOKED, None)
 }
 
 fn trigger_context_at(db: &Db, file: File, marker: &str, trigger: &str) -> Option<CompletionContextKind> {
     let text = db.text(file);
     let offset = text.find(marker).expect("marker") as u32;
-    let node = db.named_node_at(file, offset).expect("node at marker");
-    detect_ctx(&node, offset, CompletionTriggerKind::TRIGGER_CHARACTER, Some(trigger))
+    detect_ctx(&cursor(db, file, offset), CompletionTriggerKind::TRIGGER_CHARACTER, Some(trigger))
 }
 
 /// The body after `is Base` must not be classified by the header's `is`.
@@ -1539,6 +1666,74 @@ fn a_return_parameter_list_is_a_type_position() {
 fn a_using_for_target_accepts_a_partial_type() {
     let (db, file) = make_test_db("contract C { using L for ui/*here*/; }");
     assert!(matches!(context_at(&db, file, "/*here*/"), Some(CompletionContextKind::Type)));
+}
+
+/// A statement that was never terminated merges with the next line, so its own keyword decides.
+#[test]
+fn a_merged_statement_is_classified_from_its_own_keyword() {
+    for source in [
+        "contract C { function f() external { uint x =\n using L for /*here*/; } }",
+        "contract C { function f(\n using L for /*here*/; } }",
+    ] {
+        let (db, file) = make_test_db(source);
+        assert!(
+            matches!(context_at(&db, file, "/*here*/"), Some(CompletionContextKind::Type)),
+            "the `using` directive's target is a type slot in {source:?}: {:?}",
+            context_at(&db, file, "/*here*/")
+        );
+    }
+
+    let (db, file) = make_test_db("contract C { function f(function(uint) external cb, /*here*/) external {} }");
+    assert!(
+        matches!(context_at(&db, file, "/*here*/"), Some(CompletionContextKind::Type)),
+        "a function type's parameter list is a type slot, not a modifier list"
+    );
+}
+
+/// An empty target is a type slot, and a `using` directive has no name.
+#[test]
+fn a_using_for_target_is_a_type_position_when_empty() {
+    let (db, file) = make_test_db("contract C { using L for /*here*/; }");
+    assert!(matches!(context_at(&db, file, "/*here*/"), Some(CompletionContextKind::Type)));
+    assert_offered(&labels_at(&db, file, "/*here*/"), &["bool", "uint256"]);
+}
+
+/// `using L for T` takes a library name, so a contract or primitive is not an offer.
+#[test]
+fn a_using_source_offers_only_a_library() {
+    let (db, file) = make_test_db(
+        "library L { function inc(uint x) internal pure returns (uint) { return x; } } \
+         contract C0 {} \
+         contract C { using /*here*/ for uint; }",
+    );
+    let labels = labels_at(&db, file, "/*here*/");
+    assert_offered(&labels, &["L"]);
+    assert_absent(&labels, &["C0", "bool"]);
+}
+
+/// The braced form attaches functions, so it offers those and nothing type-shaped.
+#[test]
+fn a_using_alias_list_offers_only_functions() {
+    let (db, file) = make_test_db(
+        "library L { function inc(uint x) internal pure returns (uint) { return x; } } \
+         contract C0 {} \
+         function freeFn(uint x) pure returns (uint) { return x; } \
+         contract C { using {/*here*/ } for uint; }",
+    );
+    let labels = labels_at(&db, file, "/*here*/");
+    assert_offered(&labels, &["freeFn"]);
+    assert_absent(&labels, &["C0", "bool"]);
+}
+
+/// A qualified alias resolves through the dot, where only functions may follow.
+#[test]
+fn a_using_alias_member_offers_functions() {
+    let labels = dot_labels_at_cursor(
+        "library L { function inc(uint x) internal pure returns (uint) { return x; } uint v; } \
+         contract C { using {L.|} for uint; }",
+    );
+    assert_offered(&labels, &["inc"]);
+    assert_absent(&labels, &["v"]);
 }
 
 /// A `.` trigger never falls back to plain expression completion.

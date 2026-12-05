@@ -1,10 +1,12 @@
 pub mod completion;
+mod cursor;
 pub mod definition;
 pub mod diagnostics;
 pub mod folding;
 pub mod hover;
 pub mod references;
 pub mod rename;
+pub mod semantic_tokens;
 pub mod symbols;
 pub mod view_ast;
 pub mod view_hir;

@@ -474,6 +474,15 @@ impl<'db, 'store> Inferer<'db, 'store> {
 
     /// A call written with named arguments — `f({a: 1, b: 2})`.
     pub(super) fn check_named_call(&mut self, call: ExprId, callee: ExprId, named: &[NamedArg], arg_types: &[Ty]) -> Ty {
+        // A modifier invocation and a base constructor take positional arguments only.
+        if self.in_modifier() {
+            return self.fail(
+                SemanticId::Expr(call),
+                "named arguments cannot be used for a modifier invocation or a base constructor",
+                Ty::invalid(self.db),
+            );
+        }
+
         let mut values = Vec::with_capacity(named.len());
         for arg in named.iter() {
             values.push(arg.value);

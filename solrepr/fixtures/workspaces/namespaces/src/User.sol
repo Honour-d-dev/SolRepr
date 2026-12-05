@@ -9,7 +9,9 @@ contract X is ns.D {
         p.b = 2;
     }
 
-    function h(address who) external pure returns (ns.D) {
+    function h(address who) external returns (ns.D) {
+        (bool ok, bytes memory data) = who.call("");
+        who.call{gas: 5}("");
         return ns.D(who);
     }
 }

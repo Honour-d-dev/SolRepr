@@ -997,7 +997,7 @@ checksum = "009994f150cc0cd50ff54917d5bc8bffe8cad10ca10d81c34da2ec421ae61782"
 [[package]]
 name = "tree-sitter-solidity"
 version = "1.2.13"
-source = "git+https://github.com/Honour-d-dev/tree-sitter-solidity.git?rev=014bab0#014bab0a91b0d54e9f0db475945a19e510cb09ad"
+source = "git+https://github.com/Honour-d-dev/tree-sitter-solidity.git?rev=287df995095bb404dae546badf0b272beb52b38f#287df995095bb404dae546badf0b272beb52b38f"
 dependencies = [
  "cc",
  "tree-sitter-language",

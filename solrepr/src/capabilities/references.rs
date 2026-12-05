@@ -5,6 +5,7 @@ use rustc_hash::FxHashSet;
 
 use crate::ast::kinds::NodeKind;
 use crate::ast::{ImportId, NodeRange};
+use crate::capabilities::cursor::Cursor;
 use crate::hir::exprs::Name;
 use crate::hir::syntax_store::{for_each_semantic, semantic_at};
 use crate::hir::types::Primitive;
@@ -54,11 +55,9 @@ pub(crate) fn locate(db: &Db, path: &NormalizedPath, position: Position) -> Opti
         return None;
     }
     let (file, offset) = db.convert(path, position)?;
-    let node = db.named_node_at(file, offset)?;
-    let def = db.enclosing_container(node.node(), file)?;
-    let range = NodeRange::from(&node.node());
-    let editable = matches!(node.node().kind_id().into(), NodeKind::IDENTIFIER | NodeKind::ENUM_VALUE);
-    editable.then_some((def, range))
+    let cursor = Cursor::at(db, file, offset)?;
+    let word = cursor.word?;
+    matches!(word.kind, NodeKind::IDENTIFIER | NodeKind::ENUM_VALUE).then_some((cursor.container, word.range))
 }
 
 /// Every spelling in scope that denotes `target`.
@@ -180,7 +179,7 @@ pub(crate) fn is_reserved(name: &str) -> bool {
     KEYWORDS.contains(&name) || Primitive::parse(name) != Primitive::Undefined
 }
 
-const KEYWORDS: &[&str] = &[
+pub(crate) const KEYWORDS: &[&str] = &[
     "abstract",
     "after",
     "address",

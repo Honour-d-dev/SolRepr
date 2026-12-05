@@ -1821,6 +1821,24 @@ fn named_arguments_are_refused_where_there_are_no_parameter_names() {
     accepted("C c = new C({});");
 }
 
+/// A modifier invocation and a base constructor take positional arguments only.
+#[test]
+fn named_arguments_are_refused_for_modifiers_and_base_constructors() {
+    for source in [
+        "contract C { modifier m(uint a) { _; } function f() external m({a: 1}) { } }",
+        "contract Base { constructor(uint a) { } } contract C is Base({a: 1}) { }",
+    ] {
+        let (db, file) = make_test_db(source);
+        let diagnostics = crate::hir::diagnostics::collect_diagnostics(&db, file);
+        assert!(
+            diagnostics.iter().any(|diagnostic| diagnostic
+                .message
+                .contains("named arguments cannot be used for a modifier invocation")),
+            "{source}: {diagnostics:?}"
+        );
+    }
+}
+
 /// A `using`-attached function's receiver is implicit — the member access
 /// supplies it — so it is not part of the named set. `token.w({ to: a, v: v })`
 /// names the two explicit parameters, not the bound receiver.

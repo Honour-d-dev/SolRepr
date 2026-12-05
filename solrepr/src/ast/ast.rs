@@ -14,10 +14,7 @@ pub struct Ast {
 
 impl Ast {
     pub fn new(tree: Tree, source: Arc<str>) -> Self {
-        Self {
-            tree, 
-            source
-        }
+        Self { tree, source }
     }
 
     pub fn tree(&self) -> &Tree {
@@ -38,7 +35,7 @@ impl Ast {
 
 /// Manual impl to avoid doing a deep tree comparison (node by node)
 /// if the sources are equal, the trees are as well
-/// Allthough source comparison is less stable 
+/// Allthough source comparison is less stable
 /// ie. slightly different source can produce identical trees as the parser does not account whitespaces
 /// Its more predictable.
 impl PartialEq for Ast {
@@ -81,13 +78,14 @@ impl AstNode {
         self.node
     }
 
-    pub fn ast(&self) -> Ast {
-        (*self.ast).clone()
-    }
-
     #[inline]
     pub fn text(&self) -> &str {
         &self.ast.source[self.node().byte_range()]
+    }
+
+    #[inline]
+    pub fn source(&self) -> &str {
+        &self.ast.source
     }
 
     #[inline]

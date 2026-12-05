@@ -350,37 +350,17 @@ impl ExprBuilder for BodyBuilder {
         &self.ast_root
     }
 
-    fn alloc_expr_range(&mut self, expr: Expr, range: NodeRange) -> ExprId {
+    fn record_expr(&mut self, expr: Expr, range: NodeRange) -> ExprId {
         let expr_id = self.syntax_store.exprs.alloc(expr);
         let order = self.next_order();
         self.expr_orders.insert(expr_id, order);
         self.source_map.expr_ranges.insert(expr_id, range);
-        self.source_map.range_to_semantic.insert(range, SemanticId::Expr(expr_id));
         self.expr_scopes.insert(expr_id, self.current_scope);
         expr_id
     }
 
-    fn alloc_member_expr(&mut self, member: Expr, range: NodeRange, prop: NodeRange) -> ExprId {
-        let mem_id = self.alloc_expr_range(member, range);
-        self.source_map.range_to_semantic.insert(prop, SemanticId::Expr(mem_id));
-        mem_id
-    }
-
-    fn alloc_call_expr(&mut self, call: Expr, node: Node, ident: Option<NodeRange>) -> ExprId {
-        let call_id = self.alloc_expr(call, node);
-        if let Some(ident) = ident {
-            self.source_map.range_to_semantic.insert(ident, SemanticId::Expr(call_id));
-        };
-        call_id
-    }
-
-    fn alloc_wrapper_expr(&mut self, expr: Expr, node: Node) -> ExprId {
-        let expr_id = self.syntax_store.exprs.alloc(expr);
-        let order = self.next_order();
-        self.expr_orders.insert(expr_id, order);
-        self.source_map.expr_ranges.insert(expr_id, NodeRange::from(&node));
-        self.expr_scopes.insert(expr_id, self.current_scope);
-        expr_id
+    fn claim_range(&mut self, range: NodeRange, id: ExprId) {
+        self.source_map.range_to_semantic.insert(range, SemanticId::Expr(id));
     }
 }
 

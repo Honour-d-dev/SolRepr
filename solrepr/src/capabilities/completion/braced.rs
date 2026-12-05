@@ -28,9 +28,8 @@ enum CalleeKind {
 /// The braced group (`f({ … })` or `f{ … }()`) the cursor sits in when at a
 /// key position. `None` in value positions (after `:`) or outside braced groups.
 pub(super) fn braced_group(node: &AstNode, offset: u32) -> Option<CompletionContextKind> {
-    let ast = node.ast();
     let (group, kind, callee, brace) = find_braced_group(node, offset)?;
-    let (at_key, insert_separator, existing) = scan_group_entries(group, ast.source(), brace, offset);
+    let (at_key, insert_separator, existing) = scan_group_entries(group, node.source(), brace, offset);
     at_key.then_some(CompletionContextKind::BracedGroup {
         kind,
         callee_node: callee,
@@ -51,7 +50,8 @@ fn find_braced_group(node: &AstNode, offset: u32) -> Option<(tree_sitter::Node<'
                 let brace = open_brace_before(cand, offset)?;
                 return Some((cand, GroupKind::CallOptions, node.upcast(cand), brace));
             }
-            NodeKind::CALL_ARGUMENT => {
+            // The named list is its own node: `f({a: 1})` nests `call_struct_arguments` under the call.
+            NodeKind::CALL_ARGUMENT | NodeKind::CALL_STRUCT_ARGUMENTS => {
                 if let Some(brace) = open_brace_before(cand, offset) {
                     let call = named_arg_call_node(cand.parent()?)?;
                     return Some((cand, GroupKind::NamedArgs, node.upcast(call), brace));
@@ -85,7 +85,10 @@ fn child_group_at(node: tree_sitter::Node<'_>, offset: u32) -> Option<tree_sitte
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
         if child.start_byte() as u32 <= offset && offset <= child.end_byte() as u32 {
-            if matches!(child.kind_id().into(), NodeKind::CALL_ARGUMENT | NodeKind::CALL_OPTIONS) {
+            if matches!(
+                child.kind_id().into(),
+                NodeKind::CALL_ARGUMENT | NodeKind::CALL_STRUCT_ARGUMENTS | NodeKind::CALL_OPTIONS
+            ) {
                 return Some(child);
             }
             if let Some(found) = child_group_at(child, offset) {

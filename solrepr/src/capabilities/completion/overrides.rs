@@ -17,7 +17,7 @@ use super::items::{completion_kind_for_def, documentation_for_def, label_details
 pub(super) fn listed_bases(node: tree_sitter::Node<'_>, source: &str) -> FxHashSet<Name> {
     let mut cursor = node.walk();
     node.named_children(&mut cursor)
-        .filter(|child| child.kind_id() == u16::from(NodeKind::USER_DEFINED_TYPE))
+        .filter(|child| child.kind_id() == u16::from(NodeKind::IDENTIFIER_PATH))
         .map(|child| {
             let text = source[child.byte_range()].trim();
             text.rsplit('.').next().unwrap_or(text).into()

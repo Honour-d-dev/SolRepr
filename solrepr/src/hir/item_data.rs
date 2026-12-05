@@ -181,31 +181,14 @@ impl ExprBuilder for ItemBuilder {
         &self.root
     }
 
-    fn alloc_expr_range(&mut self, expr: Expr, range: NodeRange) -> ExprId {
+    fn record_expr(&mut self, expr: Expr, range: NodeRange) -> ExprId {
         let expr_id = self.syntax_store.exprs.alloc(expr);
         self.source_map.expr_ranges.insert(expr_id, range);
-        self.source_map.range_to_semantic.insert(range, SemanticId::Expr(expr_id));
         expr_id
     }
 
-    fn alloc_member_expr(&mut self, member: Expr, range: NodeRange, prop: NodeRange) -> ExprId {
-        let mem_id = self.alloc_expr_range(member, range);
-        self.source_map.range_to_semantic.insert(prop, SemanticId::Expr(mem_id));
-        mem_id
-    }
-
-    fn alloc_call_expr(&mut self, call: Expr, node: Node, ident: Option<NodeRange>) -> ExprId {
-        let call_id = self.alloc_expr(call, node);
-        if let Some(ident) = ident {
-            self.source_map.range_to_semantic.insert(ident, SemanticId::Expr(call_id));
-        };
-        call_id
-    }
-
-    fn alloc_wrapper_expr(&mut self, expr: Expr, node: Node) -> ExprId {
-        let expr_id = self.syntax_store.exprs.alloc(expr);
-        self.source_map.expr_ranges.insert(expr_id, NodeRange::from(&node));
-        expr_id
+    fn claim_range(&mut self, range: NodeRange, id: ExprId) {
+        self.source_map.range_to_semantic.insert(range, SemanticId::Expr(id));
     }
 }
 
@@ -263,19 +246,19 @@ impl ItemBuilder {
                     let expr = if let Some(alias) = symbol.alias {
                         let alias_node = aliases.next().unwrap();
                         let expr = Expr::Ident(alias);
-                        self.alloc_expr(expr.clone(), alias_node);
+                        self.alloc_expr(expr.clone(), NodeRange::from(&alias_node));
                         expr
                     } else {
                         Expr::Ident(symbol.name)
                     };
                     let name_node = names.next().unwrap();
-                    self.alloc_expr(expr, name_node);
+                    self.alloc_expr(expr, NodeRange::from(&name_node));
                 }
             }
             ImportKind::Namespace { alias } => {
                 let expr = Expr::Ident(alias);
                 let node = import_node.child_by_field_id(FieldKind::ALIAS.into()).unwrap();
-                self.alloc_expr(expr, node);
+                self.alloc_expr(expr, NodeRange::from(&node));
             }
             ImportKind::Full => {} //only has path
         };
@@ -283,7 +266,7 @@ impl ItemBuilder {
         let node = import_node.child_by_field_id(FieldKind::SOURCE.into()).unwrap();
         let path = self.root().text_by_range(node.byte_range()).trim_matches(['"', '\'']);
         let expr = Expr::Path(path.into());
-        self.alloc_expr(expr, node);
+        self.alloc_expr(expr, NodeRange::from(&node));
 
         ImportData {
             syntax_store: mem::take(&mut self.syntax_store),
@@ -343,7 +326,7 @@ impl ItemBuilder {
         }
         let paths = node
             .named_children(&mut node.walk())
-            .filter(|path| path.kind_id() == NodeKind::USER_DEFINED_TYPE)
+            .filter(|path| path.kind_id() == NodeKind::IDENTIFIER_PATH)
             .map(|path| OverridePath {
                 ty_ref: self.lower_type(path),
             })

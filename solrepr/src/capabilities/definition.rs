@@ -3,11 +3,11 @@ use lsp_server::{Request, Response};
 use lsp_types::{GotoDefinitionParams, GotoDefinitionResponse, Location as LspLocation};
 
 use crate::ast::NodeRange;
+use crate::capabilities::cursor::Cursor;
 use crate::hir::body_map::{BodyOwnerId, LocalId};
 use crate::hir::syntax_store::semantic_at;
 use crate::ir::def_map::DefId;
 use crate::paths::NormalizedPath;
-use crate::salsa::hir_db::container_at;
 use crate::salsa::root_db::RootDb;
 use crate::salsa::{Db, File, HirDb};
 
@@ -28,12 +28,11 @@ pub fn definition(db: &Db, request: Request) -> Result<Response> {
     }
     let position = params.text_document_position_params.position;
     let (file, offset) = db.convert(&path, position).context("document is not loaded")?;
-    let node = db.named_node_at(file, offset).context("No node at cursor")?; //we do node_at inside context already
-    let container = container_at(db, file, offset).context("no container at cursor")?;
-    let range = NodeRange::from(&node.node());
+    let cursor = Cursor::at(db, file, offset).context("No cursor at position")?;
 
-    let location = semantic_at(db, container, range)
-        .and_then(|id| identity_of_semantic(db, container, id))
+    let word = cursor.word.context("No word at cursor")?;
+    let location = semantic_at(db, cursor.container, word.range)
+        .and_then(|id| identity_of_semantic(db, cursor.container, id))
         .and_then(|identity| location_of(db, identity));
 
     let result = match location {
