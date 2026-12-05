@@ -2,7 +2,7 @@
   "name": "solrepr",
   "displayName": "SolRepr",
   "description": "Semantic analyzer and language server for Solidity",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "publisher": "solrepr",
   "license": "MIT OR Apache-2.0",
   "repository": {
@@ -26,9 +26,6 @@
   },
   "categories": [
     "Programming Languages"
-  ],
-  "extensionPack": [
-    "tintinweb.vscode-solidity-language"
   ],
   "activationEvents": [
     "workspaceContains:**/*.sol",
@@ -73,6 +70,114 @@
         }
       ]
     },
+    "grammars": [
+      {
+        "language": "solidity",
+        "scopeName": "source.solidity",
+        "path": "./syntaxes/solidity.json"
+      }
+    ],
+    "semanticTokenTypes": [
+      {
+        "id": "library",
+        "superType": "type",
+        "description": "A Solidity library name. LSP has no `library` token type, and a super type lets a theme that styles `type` style this too."
+      },
+      {
+        "id": "error",
+        "superType": "type",
+        "description": "A Solidity custom error. LSP has no `error` token type."
+      },
+      {
+        "id": "builtin",
+        "superType": "variable",
+        "description": "A magic global (`msg`, `block`, `tx`, `abi`). Neither a namespace nor a user declaration."
+      },
+      {
+        "id": "udvt",
+        "superType": "type",
+        "description": "A user-defined value type (`type Price is uint128`). A named type, not a primitive, so it must not share the `type` token with `uint256`."
+      }
+    ],
+    "semanticTokenScopes": [
+      {
+        "language": "solidity",
+        "scopes": {
+          "type": [
+            "keyword"
+          ],
+          "udvt": [
+            "entity.name.type"
+          ],
+          "class": [
+            "entity.name.type.contract"
+          ],
+          "library": [
+            "entity.name.type.library"
+          ],
+          "interface": [
+            "entity.name.type.interface"
+          ],
+          "struct": [
+            "entity.name.type.struct"
+          ],
+          "enum": [
+            "entity.name.type.enum"
+          ],
+          "enumMember": [
+            "variable.other.constant"
+          ],
+          "error": [
+            "entity.name.type.error"
+          ],
+          "event": [
+            "entity.name.function"
+          ],
+          "modifier": [
+            "entity.name.function.modifier"
+          ],
+          "function": [
+            "entity.name.function"
+          ],
+          "method": [
+            "entity.name.function"
+          ],
+          "property": [
+            "variable.other.property"
+          ],
+          "property.readonly": [
+            "variable.other.constant"
+          ],
+          "parameter": [
+            "variable.parameter.other"
+          ],
+          "variable": [
+            "variable.other"
+          ],
+          "namespace": [
+            "entity.name.type"
+          ],
+          "keyword": [
+            "keyword"
+          ],
+          "comment": [
+            "comment"
+          ],
+          "string": [
+            "string"
+          ],
+          "number": [
+            "constant.numeric"
+          ],
+          "operator": [
+            "keyword.operator"
+          ],
+          "builtin": [
+            "entity.name.function"
+          ]
+        }
+      }
+    ],
     "configuration": {
       "title": "SolRepr",
       "properties": {

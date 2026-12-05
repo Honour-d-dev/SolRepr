@@ -59,8 +59,9 @@ folding, editor configuration, and diagnostics.
 | Diagnostics: push, real-time | Supported |
 | Foundry / Hardhat / npm workspace discovery | Supported |
 | Hybrid Foundry + Hardhat projects | Supported |
+| Semantic tokens, plus lexical kinds | Supported |
 | `solc` completeness layer | Planned |
-| Signature help, workspace symbols, semantic tokens, syntax highlighting | Planned |
+| Signature help, workspace symbols | Planned |
 
 ## Status
 

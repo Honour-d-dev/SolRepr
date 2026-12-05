@@ -116,14 +116,29 @@ Planned:
 
 - Signature help
 - Workspace symbols
-- Semantic tokens
-- Syntax highlighting
 - `solc` as a completeness layer — on demand, never per edit
+
+## Semantic highlighting
+
+The server emits tokens for 23 kinds, resolved from the analysis rather than the syntax, so a
+shadowed parameter is coloured apart from the state variable of the same name.
+
+`library`, `error`, `builtin` and `udvt` are outside the LSP vocabulary. The extension declares them
+in `contributes.semanticTokenTypes` with a `superType`, and maps them to `entity.name.type.library`,
+`entity.name.type.error`, `entity.name.function` and `entity.name.type`.
+
+## Grammar
+
+`syntaxes/solidity.json` is the TextMate grammar, vendored from
+[juanfranblanco/vscode-solidity](https://github.com/juanfranblanco/vscode-solidity) under the MIT
+licence in `syntaxes/LICENSE.txt` (© 2015-2025 Juan Blanco).
 
 ## Requirements
 
 - VS Code 1.91 or newer.
-- Analysis only (for now) — Pair with [Solidity Language & Themes](https://marketplace.visualstudio.com/items?itemName=tintinweb.vscode-solidity-language) (`tintinweb.vscode-solidity-language`), for syntax-highlighting and themes.
+- **Ships the Solidity language**, grammar and language configuration, so highlighting works without
+  another extension. VS Code keeps one grammar per language id, so an extension that also provides
+  `solidity` competes with this one for it, and only one of them is used.
 - **The universal package ships no server binary.** Install the platform package for
   `linux-x64`, `darwin-arm64` or `win32-x64`, or build the server yourself with the command in
   [Build server binary from source](https://github.com/Honour-d-dev/SolRepr#build-server-binary-from-source)

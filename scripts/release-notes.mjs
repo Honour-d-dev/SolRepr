@@ -35,16 +35,22 @@ A semantic analyzer and language server for Solidity. Parsing, name resolution a
 inference run in-process, so nothing is compiled and no \`solc\` process runs as you type.
 
 ### What's in this release
-- **Named arguments** — the keys of \`f({x: 1})\` and \`S({a: 1})\` now resolve to the parameter, field
-  or call option they name, so hover, definition, references and rename all follow them.
-- **Rename across files** — renaming a parameter edits its named-argument keys in every importing
-  file, not only in the declaration's own file.
-- **Position encoding** — the server negotiates \`utf-8\`, \`utf-16\` or \`utf-32\` with the client
-  instead of assuming \`utf-16\`, so positions stay correct for every client and non-ASCII source.
-- **Dot completion in type paths** — \`Lib.\` offers the prefix's members in parameters, return types,
-  state variables, mapping values, array elements, \`using … for\` and base lists.
-- **position-aware member filtering** — a type position offers only types and a base list only contracts
-  and interfaces, so a prefix's functions no longer crowd the list.
+- **Semantic tokens** — names are coloured by what they resolve to, so a parameter reads apart from
+  the state variable it shadows, and \`constant\`/\`immutable\` apart from mutable storage. 23 kinds,
+  four of them outside the LSP vocabulary (\`library\`, \`error\`, \`builtin\`, \`udvt\`).
+- **Hover, definition, references and rename on unfinished code** — all four resolve the word under
+  the cursor instead of the enclosing node, so they survive a half-typed line and a name that
+  recovery swallowed.
+- **Completion in a \`using\` directive** — \`using L for\` offers libraries, \`using {f, L.f}\` offers
+  functions, and an empty \`for\` target is a type slot rather than a name slot.
+- **Namespace prefixes** — \`contract C is ns.\` offers the namespace's contracts, and a dangling
+  \`ns.\` or \`ns.D.\` in a declaration list completes instead of offering nothing.
+- **Address literals** — a written \`0x\` plus 40 hex digits is \`address\`, not the integer holding the
+  same bits, and uppercase \`0X\` is rejected the way \`solc\` rejects it.
+- **Named arguments where \`solc\` refuses them** — a modifier invocation and a base constructor now
+  report the braced form instead of binding its keys.
+- **VS Code: ships its own grammar** — syntax highlighting works without another extension, and the
+  four custom token types are declared with their scopes.
 
 ### VS Code extension
 
@@ -65,9 +71,8 @@ Install it either way:
 code --install-extension solrepr-${version}-<platform>.vsix
 \`\`\`
 
-Requires VS Code 1.91 or newer. SolRepr ships no grammar and no colours — pair it with
-[Solidity Language & Themes](https://marketplace.visualstudio.com/items?itemName=tintinweb.vscode-solidity-language)
-for syntax highlighting.
+Requires VS Code 1.91 or newer. The extension ships the Solidity grammar and language
+configuration, so highlighting works without another extension.
 
 ---
 
