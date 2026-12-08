@@ -216,8 +216,8 @@ fn function_type_members_match_between_lookup_and_completion() {
     // Externally-accessed function value: `.selector` and `.address`.
     let external = Ty::new(
         &db,
-        TyKind::Function {
-            callee: Callee::Fn(id),
+        TyKind::Callable {
+            callee: Callee::Function(id),
             kind: CallKind::External,
         },
     );
@@ -232,8 +232,8 @@ fn function_type_members_match_between_lookup_and_completion() {
     // Reached through a type name: `.selector` only.
     let decl = Ty::new(
         &db,
-        TyKind::Function {
-            callee: Callee::Fn(id),
+        TyKind::Callable {
+            callee: Callee::Function(id),
             kind: CallKind::ViaType(ViaTypeKind::NonLibrary),
         },
     );
@@ -243,8 +243,8 @@ fn function_type_members_match_between_lookup_and_completion() {
     // Bare internal function value: no members at all.
     let bare = Ty::new(
         &db,
-        TyKind::Function {
-            callee: Callee::Fn(id),
+        TyKind::Callable {
+            callee: Callee::Function(id),
             kind: CallKind::Direct,
         },
     );
@@ -277,19 +277,37 @@ fn error_and_event_type_members() {
     let DefId::Error(bad_id) = def_of("Bad") else {
         panic!("Bad should be an error");
     };
-    let bad_ty = Ty::new(&db, TyKind::Error(bad_id));
+    let bad_ty = Ty::new(
+        &db,
+        TyKind::Callable {
+            callee: Callee::Error(bad_id),
+            kind: CallKind::Direct,
+        },
+    );
     assert!(lookup_member(&resolver, bad_ty, &"selector".into()).is_some());
 
     let DefId::Event(done_id) = def_of("Done") else {
         panic!("Done should be an event");
     };
-    let done_ty = Ty::new(&db, TyKind::Event(done_id));
+    let done_ty = Ty::new(
+        &db,
+        TyKind::Callable {
+            callee: Callee::Event(done_id),
+            kind: CallKind::Direct,
+        },
+    );
     assert!(lookup_member(&resolver, done_ty, &"selector".into()).is_some());
 
     let DefId::Event(anon_id) = def_of("Anon") else {
         panic!("Anon should be an event");
     };
-    let anon_ty = Ty::new(&db, TyKind::Event(anon_id));
+    let anon_ty = Ty::new(
+        &db,
+        TyKind::Callable {
+            callee: Callee::Event(anon_id),
+            kind: CallKind::Direct,
+        },
+    );
     assert!(lookup_member(&resolver, anon_ty, &"selector".into()).is_none());
     assert!(member_resolutions(&resolver, anon_ty).is_empty());
 }

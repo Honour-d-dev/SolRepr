@@ -223,16 +223,15 @@ impl BodyBuilder {
         for child in block.named_children(&mut block.walk()) {
             match child.kind_id().into() {
                 NodeKind::VAR_DECLARATION_STATEMENT => self.collect_declaration(child),
-                // `try` statements expose bare parameters as direct descendants.
-                NodeKind::PARAMETER => self.add_local(child, VariableKind::Parameter, None),
                 NodeKind::STATEMENT | NodeKind::IF_STATEMENT | NodeKind::WHILE_STATEMENT | NodeKind::DO_WHILE_STATEMENT => {
                     self.walk_block(child)
                 }
-                NodeKind::BLOCK_STATEMENT | NodeKind::FOR_STATEMENT | NodeKind::TRY_STATEMENT => {
+                NodeKind::BLOCK_STATEMENT | NodeKind::FOR_STATEMENT => {
                     self.push_scope();
                     self.walk_block(child);
                     self.pop_scope();
                 }
+                NodeKind::TRY_STATEMENT => self.walk_try(child),
                 NodeKind::EXPRESSION | NodeKind::EXPRESSION_STATEMENT => {
                     self.lower_expr(child);
                 }
@@ -245,6 +244,88 @@ impl BodyBuilder {
                 }
             }
         }
+    }
+
+    /// `returns` bindings belong to the success clause and each catch clause's parameters
+    /// to that clause, so no clause reads another's. The grammar hides both lists and only
+    /// this builder has locals, so the split is made here.
+    fn walk_try(&mut self, node: Node<'_>) {
+        let mut attempt = node
+            .child_by_field_id(FieldKind::ATTEMPT.into())
+            .and_then(|attempt| self.lower_expr(attempt));
+
+        // `returns ()` and no returns clause at all have the same named children —
+        // only the keyword says the clause was written.
+        let has_returns = node.children(&mut node.walk()).any(|child| self.text(&child) == "returns");
+
+        let returns: Box<[_]> = node
+            .named_children(&mut node.walk())
+            .filter(|child| child.kind_id() == NodeKind::PARAMETER)
+            .collect();
+
+        self.push_scope();
+        let mut bindings = Vec::new();
+        let mut clauses = Vec::new();
+        for child in node.named_children(&mut node.walk()) {
+            match child.kind_id().into() {
+                // Bound in the success clause below, where they are readable.
+                NodeKind::PARAMETER => {}
+                // The attempt, lowered from its field above — recovered here when the
+                // field is absent.
+                NodeKind::EXPRESSION => {
+                    if attempt.is_none() {
+                        attempt = self.lower_expr(child);
+                    }
+                }
+                NodeKind::BLOCK_STATEMENT => {
+                    self.push_scope();
+                    for param in &returns {
+                        bindings.extend(self.add_parameter(*param));
+                    }
+                    self.walk_block(child);
+                    self.pop_scope();
+                }
+                NodeKind::CATCH_CLAUSE => clauses.push(self.walk_catch_clause(child)),
+                _ => self.walk_block(child),
+            }
+        }
+        self.pop_scope();
+
+        let Some(attempt) = attempt else { return };
+        self.alloc_expr(
+            Expr::Try {
+                attempt,
+                returns: has_returns.then(|| bindings.into_boxed_slice()),
+                clauses: clauses.into_boxed_slice(),
+            },
+            NodeRange::from(&node),
+        );
+    }
+
+    /// One `catch <name>(…) { … }` — its own scope, so its parameters cannot be read
+    /// from a sibling clause or from the success block.
+    fn walk_catch_clause(&mut self, node: Node<'_>) -> ExprId {
+        self.push_scope();
+        let mut name = None;
+        let mut params = Vec::new();
+        for child in node.named_children(&mut node.walk()) {
+            match child.kind_id().into() {
+                NodeKind::IDENTIFIER => name = Some(self.text(&child).into()),
+                NodeKind::PARAMETER => params.extend(self.add_parameter(child)),
+                NodeKind::BLOCK_STATEMENT => self.walk_block(child),
+                _ => {}
+            }
+        }
+        // Allocated before the pop, so `expr_scopes[clause]` is the clause's own scope.
+        let clause = self.alloc_expr(
+            Expr::CatchClause {
+                name,
+                params: params.into_boxed_slice(),
+            },
+            NodeRange::from(&node),
+        );
+        self.pop_scope();
+        clause
     }
 
     fn collect_declaration(&mut self, node: Node<'_>) {
@@ -269,7 +350,18 @@ impl BodyBuilder {
         }
     }
 
-    fn add_local(&mut self, node: Node, kind: VariableKind, init: Option<ExprId>) {
+    fn add_local(&mut self, node: Node, kind: VariableKind, init: Option<ExprId>) -> Option<LocalId> {
+        self.add_binding(node, kind, init, true)
+    }
+
+    /// A `try` binding — a `returns` variable or a catch parameter. Unlike a local, an
+    /// unnamed one still declares a type — `catch Error(string memory)` is legal — so it
+    /// gets a `Local` with no name, no scope entry and no range.
+    fn add_parameter(&mut self, node: Node) -> Option<LocalId> {
+        self.add_binding(node, VariableKind::Parameter, None, false)
+    }
+
+    fn add_binding(&mut self, node: Node, kind: VariableKind, init: Option<ExprId>, named: bool) -> Option<LocalId> {
         let mut name: Option<Name> = None;
         let mut ty = None;
         let mut location = None;
@@ -289,21 +381,26 @@ impl BodyBuilder {
         }
 
         // An unnamed declaration — a tuple component, say — denotes nothing.
-        let (Some(name), Some(range), Some(ty)) = (name, range, ty) else {
-            return;
-        };
-        let (ty_ref, ty_node) = ty;
+        if named && name.is_none() {
+            return None;
+        }
+        let (ty_ref, ty_node) = ty?;
         let ty_ref = match location {
             Some(loc) => self.alloc_type(TyName::Located { ty: ty_ref, loc }, ty_node),
             None => ty_ref,
         };
 
         let decl_order = self.next_order();
-        let local_id = self.locals.alloc(Local::new(Some(name.clone()), kind, ty_ref, decl_order, init));
+        let local_id = self.locals.alloc(Local::new(name.clone(), kind, ty_ref, decl_order, init));
 
-        self.scopes[self.current_scope].by_name.insert(name, local_id);
-        self.source_map.local_ranges.insert(local_id, range);
-        self.source_map.range_to_semantic.insert(range, SemanticId::Local(local_id));
+        if let Some(name) = name {
+            self.scopes[self.current_scope].by_name.insert(name, local_id);
+        }
+        if let Some(range) = range {
+            self.source_map.local_ranges.insert(local_id, range);
+            self.source_map.range_to_semantic.insert(range, SemanticId::Local(local_id));
+        }
+        Some(local_id)
     }
 
     fn alloc_scope(&mut self) -> ScopeId {

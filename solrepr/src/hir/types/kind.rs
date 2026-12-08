@@ -1,7 +1,7 @@
 use la_arena::Arena;
 use num_bigint::BigInt;
 
-use crate::ast::{ContractId, ErrorId, EventId, ModifierId};
+use crate::ast::ContractId;
 use crate::hir::body_map::Local;
 use crate::hir::builtins::{BuiltinTy, MemberNamespace};
 use crate::hir::types::func::{CallKind, Callee, Fn};
@@ -45,15 +45,19 @@ pub enum TyKind {
     /// The `type(T)` metatype — `.name`/`.min`/`.interfaceId`/`.Code`
     Meta(Type),
     Super(ContractId),
-    Error(ErrorId),
-    Event(EventId),
-    Modifier(ModifierId),
-    Function {
+    /// Anything callable — a function, getter, constructor, error, event, modifier,
+    /// allocation, or builtin — plus the kind of call it was reached on. `Callee` and
+    /// `CallKind` are the pair a `Resolution::Callable` carries.
+    Callable {
         callee: Callee,
         kind: CallKind,
     },
     Builtin(BuiltinTy),
     Void,
+    /// A type for a single value with ambiguous/multiple resolution.
+    /// The type is not invalid it just cant resolve to a single type
+    /// like the inverse of void (which means 'no type'), this is more than 1 type
+    Overload,
 }
 
 impl TyKind {
@@ -121,10 +125,7 @@ impl TyKind {
     pub fn def_id(&self) -> Option<DefId> {
         match self {
             TyKind::TypeDef(id) => Some((*id).into()),
-            TyKind::Error(id) => Some(DefId::Error(*id)),
-            TyKind::Event(id) => Some(DefId::Event(*id)),
-            TyKind::Modifier(id) => Some(DefId::Modifier(*id)),
-            TyKind::Function { callee, .. } => callee.def_id(),
+            TyKind::Callable { callee, .. } => callee.def_id(),
             TyKind::Module(file) => Some(DefId::File(*file)),
             TyKind::Super(id) => Some(DefId::Contract(*id)),
             _ => None,
@@ -173,8 +174,8 @@ impl TyKind {
             }
             (TyKind::Tuple(from), TyKind::Tuple(to)) => Self::tuple_conversion(from, to, db),
             (TyKind::FnPtr(a), TyKind::FnPtr(b)) => Self::fn_ptr_to_fn_ptr_conversion(a, b),
-            (TyKind::Function { callee, kind }, TyKind::FnPtr(sig)) => Self::fn_to_fn_ptr_conversion(*callee, *kind, sig, db),
-            (TyKind::Function { callee: a, kind: ka }, TyKind::Function { callee: b, kind: kb }) => {
+            (TyKind::Callable { callee, kind }, TyKind::FnPtr(sig)) => Self::fn_to_fn_ptr_conversion(*callee, *kind, sig, db),
+            (TyKind::Callable { callee: a, kind: ka }, TyKind::Callable { callee: b, kind: kb }) => {
                 let a = Self::fn_pointer(*a, *ka, db)?;
                 let b = Self::fn_pointer(*b, *kb, db)?;
                 Self::fn_ptr_to_fn_ptr_conversion(&a, &b)
@@ -287,9 +288,9 @@ impl TyKind {
 
     /// The function-pointer signature a callable's value has, before comparison with a declared
     /// `function (…)` type. `None` when the callee has no pointer form.
-    fn fn_pointer(callee: Callee, kind: CallKind, db: &dyn HirDb) -> Option<Fn<Type>> {
+    pub(crate) fn fn_pointer(callee: Callee, kind: CallKind, db: &dyn HirDb) -> Option<Fn<Type>> {
         let fnty = match callee {
-            Callee::Fn(id) => {
+            Callee::Function(id) => {
                 if matches!(kind, CallKind::Base(_)) && !db.function_data(id).has_body {
                     return None;
                 }
@@ -298,7 +299,10 @@ impl TyKind {
             // A getter's pointer is always external, it is reached through a message call
             Callee::Getter(id) => db.getter_signature(id)?,
             Callee::Builtin(id) => id.pointer_sig(db)?,
-            Callee::Constructor(_) | Callee::Allocation(_) => return None,
+            // An error, event, or modifier has no pointer form — it is not a value.
+            Callee::Constructor(_) | Callee::Allocation(_) | Callee::Error(_) | Callee::Event(_) | Callee::Modifier(_) => {
+                return None;
+            }
         };
         fnty.apply_kind(kind, db)
     }
@@ -315,34 +319,34 @@ impl TyKind {
             TyKind::TypeDef(id) => def_name(db, (*id).into()),
             // A function value is named by its pointer signature, the way solc names function types: the
             // defining callee is identity, not part of the type.
-            TyKind::Function { callee, kind } => Self::fn_pointer(*callee, *kind, db)
+            TyKind::Callable { callee, kind } => Self::fn_pointer(*callee, *kind, db)
                 .map(|pointer| pointer.display(db))
                 .unwrap_or_else(|| match callee {
                     Callee::Constructor(id) => db.contract_data(*id).name.to_string(),
                     Callee::Allocation(ty) => ty.display(db),
+                    Callee::Error(id) => {
+                        let data = db.error_data(*id);
+                        format!(
+                            "error {}({})",
+                            data.name,
+                            display_decl_parameters(&data.parameters, &data.syntax_store.types)
+                        )
+                    }
+                    Callee::Event(id) => {
+                        let data = db.event_data(*id);
+                        format!(
+                            "event {}({})",
+                            data.name,
+                            display_decl_parameters(&data.parameters, &data.syntax_store.types)
+                        )
+                    }
+                    Callee::Modifier(id) => format!("modifier {}", db.modifier_data(*id).name),
                     // Every other callee has a pointer form, so this is unreachable
                     // in practice; fall back to the name rather than panicking.
-                    Callee::Fn(id) => db.function_data(*id).name.to_string(),
+                    Callee::Function(id) => db.function_data(*id).name.to_string(),
                     Callee::Getter(id) => db.var_data(*id).name.to_string(),
                     Callee::Builtin(id) => id.name().to_string(),
                 }),
-            TyKind::Error(id) => {
-                let data = db.error_data(*id);
-                format!(
-                    "error {}({})",
-                    data.name,
-                    display_decl_parameters(&data.parameters, &data.syntax_store.types)
-                )
-            }
-            TyKind::Event(id) => {
-                let data = db.event_data(*id);
-                format!(
-                    "event {}({})",
-                    data.name,
-                    display_decl_parameters(&data.parameters, &data.syntax_store.types)
-                )
-            }
-            TyKind::Modifier(id) => format!("modifier {}", db.modifier_data(*id).name),
             TyKind::Module(file) => file.path(db).file_name().unwrap_or("<file>").to_string(),
             TyKind::Super(id) => format!("super {}", db.contract_data(*id).name),
             TyKind::Builtin(id) => id.name().to_string(),
@@ -368,6 +372,7 @@ impl TyKind {
             }
             TyKind::Slice(base) => format!("{} slice", base.display(db)),
             TyKind::Void => "void".into(),
+            TyKind::Overload => "overload set".into(),
             TyKind::Invalid => "<invalid>".into(),
         }
     }

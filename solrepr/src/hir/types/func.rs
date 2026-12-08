@@ -1,9 +1,9 @@
-use crate::ast::{ContractId, FunctionId, VarId};
+use crate::ast::{ContractId, ErrorId, EventId, FunctionId, ModifierId, VarId};
 use crate::hir::builtins::{BuiltinField, BuiltinFn, EXTERNAL_CALL_OPTIONS};
 use crate::hir::types::kind::TyKind;
 use crate::hir::types::syntax::{Location, Mutability, Visibility};
 use crate::hir::types::ty::{Ty, Type};
-use crate::ir::def_map::DefId;
+use crate::ir::def_map::{CallableDefId, DefId};
 use crate::salsa::HirDb;
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -187,11 +187,17 @@ impl ViaTypeKind {
     }
 }
 
+/// What a callable denotes — a declaration, an allocation, or a builtin. The same
+/// enum names a callable in a `Resolution` and in `TyKind::Callable`, so a callable's
+/// type and its resolution describe one thing.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Callee {
-    Fn(FunctionId),
+    Function(FunctionId),
     Getter(VarId),
     Constructor(ContractId),
+    Error(ErrorId),
+    Event(EventId),
+    Modifier(ModifierId),
     /// An allocation, as denoted by `new T[](n)`, `new bytes(n)`, or new string(n)`
     Allocation(Type),
     Builtin(BuiltinFn),
@@ -202,10 +208,37 @@ impl Callee {
     /// navigate to, and an allocation denotes no declaration at all.
     pub fn def_id(self) -> Option<DefId> {
         match self {
-            Callee::Fn(id) => Some(DefId::Function(id)),
+            Callee::Function(id) => Some(DefId::Function(id)),
             Callee::Getter(id) => Some(DefId::Var(id)),
             Callee::Constructor(id) => Some(DefId::Contract(id)),
+            Callee::Error(id) => Some(DefId::Error(id)),
+            Callee::Event(id) => Some(DefId::Event(id)),
+            Callee::Modifier(id) => Some(DefId::Modifier(id)),
             Callee::Allocation(_) | Callee::Builtin(_) => None,
         }
+    }
+
+    /// The callee a declaration denotes, when it is callable at all.
+    pub fn from_def(def: DefId) -> Option<Self> {
+        Some(match CallableDefId::try_from(def).ok()? {
+            CallableDefId::Function(id) => Self::Function(id),
+            CallableDefId::Getter(id) => Self::Getter(id),
+            CallableDefId::Constructor(id) => Self::Constructor(id),
+            CallableDefId::Error(id) => Self::Error(id),
+            CallableDefId::Event(id) => Self::Event(id),
+            CallableDefId::Modifier(id) => Self::Modifier(id),
+        })
+    }
+
+    pub fn is_constructor(self) -> bool {
+        matches!(self, Self::Constructor(_))
+    }
+
+    pub fn is_error(self) -> bool {
+        matches!(self, Self::Error(_))
+    }
+
+    pub fn is_event(self) -> bool {
+        matches!(self, Self::Event(_))
     }
 }

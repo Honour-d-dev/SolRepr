@@ -407,20 +407,97 @@ fn variable_declarations_are_checked() {
     }
 }
 
-/// A constant cycle is reported at every declaration on it; the query seeds
-/// the evaluated constant so a self-reference closes the cycle immediately.
+/// An overload set is rejected by its consumers through the ordinary rules: a conversion
+/// reports one mismatch naming the set, an operator rule refuses it, and an inline array
+/// fails common-type deduction. A bare statement stays quiet; `(f)(1)` is the call's case.
+#[test]
+fn an_overload_set_is_rejected_where_it_is_consumed() {
+    let (db, file) = make_test_db(
+        r#"contract C {
+            function f(uint256 x) internal pure returns (uint256) { return x; }
+            function f(bool b) internal pure returns (uint256) { return b ? 1 : 0; }
+            function sink(uint256) internal pure {}
+            function as_arg() external pure { sink(f); }
+            function as_value() external pure { uint256 y = f; }
+            function as_paren_value() external pure { uint256 y = (f); }
+            function as_callee() external pure { (f)(1); }
+            function bare() external pure { f; }
+            function as_return() external pure returns (uint256) { return f; }
+            function as_binary() external pure { uint256 y = f + 1; }
+            function as_equality() external pure { bool b = f == 1; }
+            function as_logical() external pure { bool b = f && true; }
+            function as_unary() external pure { -f; }
+            function as_ternary() external pure { uint256 y = true ? f : 1; }
+            function as_index() external pure { uint256[1] memory a; a[f]; }
+            function as_inline() external pure { uint256[2] memory a = [f, 1]; }
+        }"#,
+    );
+    for name in ["as_arg", "as_value", "as_paren_value", "as_return", "as_ternary", "as_index"] {
+        let inference = named_function_inference(&db, file, name);
+        let overload_mismatches = inference
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| {
+                matches!(
+                    diagnostic,
+                    SemanticDiagnostic::TypeMismatch { expected, actual, .. }
+                        if matches!(expected.kind(&db), TyKind::Overload) || matches!(actual.kind(&db), TyKind::Overload)
+                )
+            })
+            .count();
+        assert_eq!(overload_mismatches, 1, "{name}: {:?}", codes(&inference));
+        assert_eq!(inference.diagnostics.len(), 1, "{name}: {:?}", codes(&inference));
+    }
+
+    for name in ["as_binary", "as_equality", "as_logical", "as_unary"] {
+        let inference = named_function_inference(&db, file, name);
+        assert_eq!(inference.diagnostics.len(), 1, "{name}: {:?}", codes(&inference));
+        assert!(
+            failure_messages(&inference)
+                .iter()
+                .any(|message| message.contains("cannot be applied")),
+            "{name}: {:?}",
+            codes(&inference)
+        );
+    }
+
+    let bare = named_function_inference(&db, file, "bare");
+    assert!(bare.diagnostics.is_empty(), "{:?}", codes(&bare));
+
+    let inline = named_function_inference(&db, file, "as_inline");
+    assert_eq!(failure_messages(&inline), ["Unable to deduce common type for array elements."]);
+
+    let callee = named_function_inference(&db, file, "as_callee");
+    assert_eq!(failure_messages(&callee), ["no matching declaration found after variable lookup"]);
+}
+
+/// A constant cycle is reported at every declaration on it, naming the dependency that
+/// closes the loop — `A = B; B = A` says `B` at `A` and `A` at `B`. A self-reference is
+/// caught earlier, as the self-read rule.
 #[test]
 fn constant_cycles_are_reported_at_each_declaration() {
-    let (db, file) = make_test_db("contract C { uint constant A = B; uint constant B = A; }");
-    for name in ["A", "B"] {
+    let source = "contract C { uint constant A = B; uint constant B = A; }";
+    for order in [["A", "B"], ["B", "A"]] {
+        let (db, file) = make_test_db(source);
+        for name in order {
+            let via = if name == "A" { "B" } else { "A" };
+            let inference = var_inference(&db, file, name);
+            assert_eq!(
+                failure_messages(&inference),
+                [format!("The value of the constant {via} has a cyclic dependency.")],
+                "{order:?} / {name}"
+            );
+        }
+    }
+
+    // A three-declaration loop reports each hop.
+    let (db, file) = make_test_db("contract C { uint constant A = B; uint constant B = C; uint constant C = A; }");
+    for (name, via) in [("A", "B"), ("B", "C"), ("C", "A")] {
         let inference = var_inference(&db, file, name);
-        assert!(
-            inference.diagnostics.iter().any(|diagnostic| {
-                matches!(diagnostic, SemanticDiagnostic::InferenceFailure { message, .. }
-                    if message.contains("cyclic dependency"))
-            }),
-            "{name}: {:?}",
-            inference.diagnostics.iter().map(SemanticDiagnostic::code).collect::<Vec<_>>()
+        assert_eq!(
+            failure_messages(&inference),
+            [format!("The value of the constant {via} has a cyclic dependency.")],
+            "{name}"
         );
     }
 }
@@ -1793,6 +1870,8 @@ fn literal_arithmetic_folds_into_its_fitness() {
         "contract C { uint[2 ** 8] a; }",
         "contract C { uint16 constant A = 2 ** 8; }",
         "contract C { function f() internal pure returns (uint) { return 2 ** 8; } }",
+        // A negative exponent folds by inversion: `4 ** -1 * 4` is exactly 1.
+        "contract C { uint constant A = 4 ** -1 * 4; }",
     ] {
         let (db, file) = make_test_db(source);
         let diagnostics = collect_diagnostics(&db, file);
@@ -1803,6 +1882,8 @@ fn literal_arithmetic_folds_into_its_fitness() {
         // `5 / 2` is a rational: it converts to no integer type.
         ("contract C { uint constant A = 5 / 2; }", "uint256"),
         ("contract C { function f() internal { uint x = 5 / 2; } }", "uint256"),
+        // `2 ** -1` is a rational: it converts to no integer type.
+        ("contract C { uint constant A = 2 ** -1; }", "uint256"),
         // `2 ** 256` needs 257 bits.
         ("contract C { uint constant A = 2 ** 256; }", "uint256"),
         ("contract C { function f() internal { uint x = 2 ** 256; } }", "uint256"),
@@ -1999,6 +2080,37 @@ fn shift_assignment_takes_any_integer() {
     for source in [
         "contract C { function f(int256 x) internal pure { x += uint256(3); } }",
         "contract C { function f(int256 x) internal pure { x <<= bytes32(0); } }",
+    ] {
+        let (db, file) = make_test_db(source);
+        let diagnostics = collect_diagnostics(&db, file);
+        assert!(!diagnostics.is_empty(), "{source}: expected a diagnostic");
+    }
+}
+
+/// Arithmetic follows the operands' common type, and a literal adapts to the other side:
+/// solc 0.8.33 gives `uint8 + uint16` and `uint8 + 300` the type `uint16`, while
+/// `int8 + uint8` is 2271. A shift takes the base's type, so `int256 << uint256(3)` compiles.
+#[test]
+fn arithmetic_follows_the_common_type() {
+    for source in [
+        "contract C { function f(uint8 a, uint16 b) internal pure returns (uint16) { return a + b; } }",
+        "contract C { function f(uint8 x) internal pure returns (uint16) { return x + 300; } }",
+        "contract C { function f(uint8 x) internal pure returns (uint16) { return 300 + x; } }",
+        "contract C { function f(bytes32 a, bytes32 b) internal pure returns (bytes32) { return a & b; } }",
+        "contract C { function f(int256 x) internal pure returns (int256) { return x << uint256(3); } }",
+    ] {
+        let (db, file) = make_test_db(source);
+        let diagnostics = collect_diagnostics(&db, file);
+        assert!(diagnostics.is_empty(), "{source}: {diagnostics:?}");
+    }
+
+    for source in [
+        // No common type: neither `int8` nor `uint8` converts to the other.
+        "contract C { function f(int8 a, uint8 b) internal pure returns (int8) { return a + b; } }",
+        // A negative literal reaches no unsigned type, so `-1 + x` has none either.
+        "contract C { function f(uint8 x) internal pure returns (uint8) { return -1 + x; } }",
+        // The common type is `uint16`, so the sum does not narrow back.
+        "contract C { function f(uint8 x) internal pure returns (uint8) { return x + 300; } }",
     ] {
         let (db, file) = make_test_db(source);
         let diagnostics = collect_diagnostics(&db, file);

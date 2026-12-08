@@ -69,6 +69,7 @@ impl NodeKind {
     pub const STATEMENT: NodeKind = NodeKind(372);
     pub const IF_STATEMENT: NodeKind = NodeKind(401);
     pub const TRY_STATEMENT: NodeKind = NodeKind(408);
+    pub const CATCH_CLAUSE: NodeKind = NodeKind(409);
     pub const FOR_STATEMENT: NodeKind = NodeKind(402);
     pub const BLOCK_STATEMENT: NodeKind = NodeKind(396);
     pub const WHILE_STATEMENT: NodeKind = NodeKind(403);
@@ -108,6 +109,7 @@ impl NodeKind {
     pub const NAMED_ARGUMENT: NodeKind = NodeKind(444);
     pub const REVERT_ARGUMENTS: NodeKind = NodeKind(533);
     pub const TUPLE_EXPRESSION: NodeKind = NodeKind(434);
+    pub const PARENTHESIZED_EXPRESSION: NodeKind = NodeKind(445);
     pub const REVERT_STATEMENT: NodeKind = NodeKind(407);
     pub const MEMBER_EXPRESSION: NodeKind = NodeKind(439);
     pub const INCOMPLETE_MEMBER_EXPRESSION: NodeKind = NodeKind(440);
@@ -203,7 +205,7 @@ impl FieldKind {
     pub const ANCESTOR: FieldKind = FieldKind(2);
     // pub const ANCESTOR_ARGUMENTS: FieldKind = FieldKind(3);
     // pub const ARGUMENT: FieldKind = FieldKind(4);
-    // pub const ATTEMPT: FieldKind = FieldKind(5);
+    pub const ATTEMPT: FieldKind = FieldKind(5);
     pub const BASE: FieldKind = FieldKind(6);
     pub const BODY: FieldKind = FieldKind(7);
     // pub const CONDITION: FieldKind = FieldKind(8);

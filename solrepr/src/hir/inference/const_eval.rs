@@ -5,11 +5,11 @@ use crate::hir::body_map::ScopeId;
 use crate::hir::builtins::BuiltinFn;
 use crate::hir::exprs::{BinaryOp, Expr, ExprId, Literal, Name, UnaryOp};
 use crate::hir::item_data::SemanticId;
-use crate::hir::resolution::{Callable, CallableOrigin, Resolution};
+use crate::hir::resolution::{Callable, Resolution};
 use crate::hir::resolver::Resolver;
 use crate::hir::syntax_store::SyntaxStore;
 use crate::hir::types::VariableKind;
-use crate::hir::types::{LiteralKind, Primitive, Ty, TyKind, Type};
+use crate::hir::types::{Callee, LiteralKind, Primitive, Ty, TyKind, Type};
 use crate::ir::def_map::{DefId, TypeDefId};
 use crate::salsa::hir_db::def_name;
 use crate::salsa::interned_db::Var;
@@ -57,7 +57,7 @@ impl ConstValue {
     }
 
     /// The literal fitness this value denotes, when folding fixed it exactly.
-    fn literal_kind(&self) -> Option<LiteralKind> {
+    pub(super) fn literal_kind(&self) -> Option<LiteralKind> {
         match self {
             Self::Rational(num, den) => Some(LiteralKind::from_rational(num.clone(), den.clone(), None)),
             Self::Wide(kind) => Some(*kind),
@@ -215,6 +215,7 @@ fn saturated_shift_kind(value: &BigInt) -> LiteralKind {
 /// Why an expression does not fold to a [`ConstValue`]. `range` always
 /// points into the *caller's* store: failures inside a foreign constant's
 /// initializer re-anchor to the reference that reached it.
+#[derive(Clone)]
 pub(super) struct ConstError {
     pub expr: ExprId,
     pub kind: ConstErrorKind,
@@ -225,9 +226,9 @@ pub enum ConstErrorKind {
     /// No constant denotes this expression — an unresolved name, a call, an
     /// `immutable`, `msg.sender`. Reported with the call site's own phrasing.
     NotConstant,
-    /// `const A = B; const B = A;` — `via` is the constant the cycle
-    /// re-enters, named in the diagnostic. Propagates across foreign stores
-    /// because every reference on the cycle is a reporting site.
+    /// `const A = B; const B = A;` — `via` is the constant whose own value is cyclic.
+    /// `const_value` renames it to itself, so the diagnostic names a dependency rather
+    /// than whichever query happened to close the loop.
     Cyclic(DefId),
     /// `x / 0` or `x % 0`. Inference's own divisor check reports the same
     /// failure at the same range — the sink dedups it.
@@ -240,12 +241,15 @@ pub enum ConstErrorKind {
     Foreign,
 }
 
-/// A constant's folded value, keyed by its declaration. The value is a
-/// property of the declaration, not of a body's inference run, so it is
-/// memoized at the query. `ConstEval::eval_var` keeps inlining a referenced
-/// constant's initializer, so the query never re-enters itself and a cycle
-/// never becomes a salsa cycle.
-#[salsa::tracked]
+/// Folded results keyed by expression — one per inference run, filled by the evaluator that
+/// walks that run's store. A foreign constant's initializer is a different arena, so it gets
+/// none: the key would name an unrelated node.
+pub(super) type ConstCache = ArenaMap<ExprId, Result<ConstValue, ConstError>>;
+
+/// A constant's folded value, keyed by its declaration. It is memoized at the query, so a
+/// reference asks for the constant rather than re-inlining its initializer — each declaration
+/// folds once per revision however many references reach it.
+#[salsa::tracked(cycle_fn = const_value_cycle_recover, cycle_initial = const_value_cycle_initial)]
 pub fn const_value<'db>(db: &'db dyn HirDb, v: Var<'db>) -> Result<ConstValue, ConstErrorKind> {
     let id = v.id(db);
     let data = db.var_data(id);
@@ -255,17 +259,41 @@ pub fn const_value<'db>(db: &'db dyn HirDb, v: Var<'db>) -> Result<ConstValue, C
     let Some(init) = data.init else {
         return Err(ConstErrorKind::NotConstant);
     };
-    let def = DefId::Var(id);
-    let resolver = Resolver::for_declaration(db, def);
-    let mut eval = ConstEval::new(db, &data.syntax_store, &resolver, None, None);
-    eval.visiting.push(def);
-    eval.eval(init).map_err(|error| error.kind)
+    let resolver = Resolver::for_declaration(db, DefId::Var(id));
+    let mut cache = ConstCache::default();
+    ConstEval::new(db, &data.syntax_store, &resolver, None, None)
+        .with_cache(&mut cache)
+        .eval(init)
+        .map_err(|error| match error.kind {
+            // The cycle names *this* constant, so the value is a property of the
+            // declaration rather than of which query entered first.
+            ConstErrorKind::Cyclic(_) => ConstErrorKind::Cyclic(DefId::Var(id)),
+            kind => kind,
+        })
+}
+
+/// The constant whose evaluation re-entered itself. Salsa hands this the closing query's
+/// own arguments, which is exactly the `via` the diagnostic names.
+fn const_value_cycle_initial<'db>(db: &'db dyn HirDb, _id: salsa::Id, v: Var<'db>) -> Result<ConstValue, ConstErrorKind> {
+    Err(ConstErrorKind::Cyclic(DefId::Var(v.id(db))))
+}
+
+/// A cycle never converges — every round re-enters the same constant — so the recovery
+/// keeps the round's value instead of iterating to a fixed point.
+fn const_value_cycle_recover<'db>(
+    _db: &'db dyn HirDb,
+    _c: &salsa::Cycle,
+    _last: &Result<ConstValue, ConstErrorKind>,
+    value: Result<ConstValue, ConstErrorKind>,
+    _v: Var<'db>,
+) -> Result<ConstValue, ConstErrorKind> {
+    value
 }
 
 // ── Inferer entry points ─────────────────────────────────────────────────
 
 impl<'db, 'store> Inferer<'db, 'store> {
-    pub(super) fn eval_const(&self, expr: ExprId) -> Result<ConstValue, ConstError> {
+    pub(super) fn eval_const(&mut self, expr: ExprId) -> Result<ConstValue, ConstError> {
         ConstEval::new(
             self.db,
             self.input.store,
@@ -273,6 +301,7 @@ impl<'db, 'store> Inferer<'db, 'store> {
             self.input.expr_scopes,
             self.input.expr_orders,
         )
+        .with_cache(&mut self.const_cache)
         .eval(expr)
     }
 
@@ -295,12 +324,6 @@ impl<'db, 'store> Inferer<'db, 'store> {
         }
     }
 
-    /// The literal kind a folded expression denotes; `None` when it cannot be folded. A `**`
-    /// too wide to build still folds to an exact kind, so the conversion rejects it on width.
-    pub(super) fn folded_literal(&self, expr: ExprId) -> Option<LiteralKind> {
-        self.eval_const(expr).ok()?.literal_kind()
-    }
-
     /// Reports a `ConstError` at the site `error` names — `not_constant` is
     /// the caller's phrasing for the `NotConstant` kind. `Foreign` errors
     /// stay silent: the failing declaration's own check owns them.
@@ -318,16 +341,15 @@ impl<'db, 'store> Inferer<'db, 'store> {
 
 // ── The evaluator ────────────────────────────────────────────────────────
 
-/// Evaluates compile-time-constant expressions, tracking visited declarations
-/// to break cycles. Separate from `Inferer` because a foreign constant's
-/// initializer evaluates in *its* store, resolver, and scopes.
+/// Evaluates compile-time-constant expressions. Separate from `Inferer` because a
+/// constant's initializer evaluates in *its* store, resolver, and scopes
 pub(super) struct ConstEval<'a, 'db> {
     db: &'db dyn HirDb,
     store: &'a SyntaxStore,
     resolver: &'a Resolver<'db>,
     expr_scopes: Option<&'a ArenaMap<ExprId, ScopeId>>,
     expr_orders: Option<&'a ArenaMap<ExprId, u32>>,
-    visiting: Vec<DefId>,
+    cache: Option<&'a mut ConstCache>,
 }
 
 impl<'a, 'db> ConstEval<'a, 'db> {
@@ -344,8 +366,15 @@ impl<'a, 'db> ConstEval<'a, 'db> {
             resolver,
             expr_scopes,
             expr_orders,
-            visiting: Vec::new(),
+            cache: None,
         }
+    }
+
+    /// Memoize this evaluator's results into the run's cache. Only the store the cache was
+    /// filled from may use it, so a constant's initializer and a body's run each get their own.
+    pub(super) fn with_cache(mut self, cache: &'a mut ConstCache) -> Self {
+        self.cache = Some(cache);
+        self
     }
 
     fn not_constant(&self, expr: ExprId) -> ConstError {
@@ -368,7 +397,22 @@ impl<'a, 'db> ConstEval<'a, 'db> {
         self.resolver.resolve_name_in(name, scope, order, is_self_name)
     }
 
+    /// A node's value, memoized when this evaluator owns a cache: a literal chain is walked
+    /// once per run however many ancestors re-fold it.
     pub(super) fn eval(&mut self, expr: ExprId) -> Result<ConstValue, ConstError> {
+        if let Some(cache) = self.cache.as_ref()
+            && let Some(result) = cache.get(expr)
+        {
+            return result.clone();
+        }
+        let result = self.eval_node(expr);
+        if let Some(cache) = self.cache.as_mut() {
+            cache.insert(expr, result.clone());
+        }
+        result
+    }
+
+    fn eval_node(&mut self, expr: ExprId) -> Result<ConstValue, ConstError> {
         match self.store.exprs[expr].clone() {
             Expr::Literal(literal) => self.eval_literal(expr, &literal),
             Expr::Ident(name) => match self.resolve_ident(expr, &name) {
@@ -383,6 +427,24 @@ impl<'a, 'db> ConstEval<'a, 'db> {
                 // constant, just unevaluated.
                 if value.is_opaque() && !matches!(op, UnaryOp::Delete) {
                     return Ok(ConstValue::Opaque);
+                }
+                // A `**` too wide to build stays a fitness fact, so negating it is
+                // `neg` flipping and a bit-not is the all-ones it always is.
+                if let ConstValue::Wide(kind) = value {
+                    return match (op, kind) {
+                        (UnaryOp::Neg, LiteralKind::Int { neg, min_bits, .. }) => Ok(ConstValue::Wide(LiteralKind::Int {
+                            neg: !neg,
+                            min_bits,
+                            exact_bytes: None,
+                        })),
+                        (UnaryOp::Neg, LiteralKind::Rational) => Ok(ConstValue::Wide(LiteralKind::Rational)),
+                        (UnaryOp::BitNot, LiteralKind::Int { min_bits, .. }) => Ok(ConstValue::Wide(LiteralKind::Int {
+                            neg: true,
+                            min_bits,
+                            exact_bytes: None,
+                        })),
+                        _ => Err(self.not_constant(expr)),
+                    };
                 }
                 match op {
                     UnaryOp::Neg => value
@@ -418,12 +480,11 @@ impl<'a, 'db> ConstEval<'a, 'db> {
             Expr::Member { obj, prop } => self.eval_member(expr, obj, &prop),
             Expr::Call { callee, args } => self.eval_call(expr, callee, &args),
             Expr::ArrayAccess { base, index: Some(index) } => self.eval_index(expr, base, index),
-            // `(x)` lowers as a single-element tuple — peel it like solc's
-            // parens. Real tuples are not foldable values.
-            Expr::Tuple(elems) => match &elems[..] {
-                [Some(inner)] => self.eval(*inner),
-                _ => Err(self.not_constant(expr)),
-            },
+            // `(x)` is transparent: `(1 + 2) * 3` folds.
+            Expr::Paren { inner } => self.eval(inner),
+            // A tuple is not a value — `(1,)` has a hole, and a component list is
+            // a destructuring target.
+            Expr::Tuple(_) => Err(self.not_constant(expr)),
             _ => Err(self.not_constant(expr)),
         }
     }
@@ -574,10 +635,8 @@ impl<'a, 'db> ConstEval<'a, 'db> {
     }
 
     fn eval_member(&mut self, expr: ExprId, obj: ExprId, prop: &Name) -> Result<ConstValue, ConstError> {
-        if let Expr::MetaType(inner) = self.store.exprs[obj] {
-            return self.eval_meta(expr, inner, prop);
-        }
         match self.resolve_const_expr(obj) {
+            Some(Resolution::MetaType(ty)) => self.eval_meta(expr, ty, prop),
             Some(Resolution::Type(ty)) => self.type_member(expr, &ty, prop),
             Some(Resolution::Module(file)) => self.file_member(expr, file, prop),
             // `.length` is the only value member solc folds — and only on
@@ -615,14 +674,14 @@ impl<'a, 'db> ConstEval<'a, 'db> {
                     }
                     values.push(self.eval(*arg)?);
                 }
-                match callable.origin() {
-                    CallableOrigin::Builtin(BuiltinFn::Wrap(_) | BuiltinFn::Unwrap(_)) => match values.as_slice() {
+                match callable.callee() {
+                    Callee::Builtin(BuiltinFn::Wrap(_) | BuiltinFn::Unwrap(_)) => match values.as_slice() {
                         [value] => Ok(value.clone()),
                         _ => Err(self.not_constant(expr)),
                     },
-                    CallableOrigin::Builtin(builtin) if builtin.is_const() => Ok(ConstValue::Opaque),
+                    Callee::Builtin(builtin) if builtin.is_const() => Ok(ConstValue::Opaque),
                     // `new bytes(n)` / `new string(n)`
-                    CallableOrigin::Allocation(ty)
+                    Callee::Allocation(ty)
                         if values.len() == 1
                             && matches!(
                                 ty.peel_loc(self.db).kind(self.db),
@@ -658,10 +717,7 @@ impl<'a, 'db> ConstEval<'a, 'db> {
     /// `type(T).min` / `.max` / `.name`. `.interfaceId` and `.*Code` are
     /// `Opaque` — solc computes them but no consumer needs the bytes. On the
     /// wrong receiver kind they are plain `NotConstant` errors.
-    fn eval_meta(&mut self, expr: ExprId, inner: ExprId, prop: &Name) -> Result<ConstValue, ConstError> {
-        let Some(Resolution::Type(ty)) = self.resolve_const_expr(inner) else {
-            return Err(self.not_constant(expr));
-        };
+    fn eval_meta(&mut self, expr: ExprId, ty: Type, prop: &Name) -> Result<ConstValue, ConstError> {
         let bits = |width: u16| -> BigInt { two_pow(u32::from(width)) };
         match (ty.kind(self.db), prop.as_str()) {
             (TyKind::Primitive(Primitive::Uint(_)), "min") => Ok(ConstValue::int(0u8)),
@@ -734,6 +790,13 @@ impl<'a, 'db> ConstEval<'a, 'db> {
     fn resolve_const_expr(&mut self, expr: ExprId) -> Option<Resolution> {
         match &self.store.exprs[expr] {
             Expr::Ident(name) => self.resolve_ident(expr, name),
+            // A paren denotes what it wraps: `(type(uint).max)` and `(C).f`.
+            Expr::Paren { inner } => self.resolve_const_expr(*inner),
+            // The metatype is its own receiver: `type(uint).max` and `(type(uint)).max`.
+            Expr::MetaType(inner) => match self.resolve_const_expr(*inner)? {
+                Resolution::Type(ty) => Some(Resolution::MetaType(ty)),
+                _ => None,
+            },
             // `new bytes(n)`/`new string(n)` is the one constant `new` form: it denotes an allocation,
             // where contract creation is a call.
             Expr::New { ty } => match self.resolve_const_expr(*ty)? {
@@ -760,51 +823,21 @@ impl<'a, 'db> ConstEval<'a, 'db> {
         }
     }
 
-    /// A `constant`'s initializer evaluates in the variable's own store and
-    /// scope. Failures inside it are `Foreign` — the constant's own check owns
-    /// them — except a cycle re-entry, which every reference reports.
+    /// A referenced `constant`, asked for through its own query. A cycle is the query's
+    /// `Cyclic`, which every reference on it reports; every other failure is the
+    /// declaration's own, so it stays silent here — that declaration's check owns it.
     fn eval_var(&mut self, expr: ExprId, var_def: DefId) -> Result<ConstValue, ConstError> {
-        let DefId::Var(var_id) = var_def else {
+        let DefId::Var(id) = var_def else {
             return Err(self.not_constant(expr));
         };
-        let data = self.db.var_data(var_id);
-        if data.kind != VariableKind::Const {
-            return Err(self.not_constant(expr));
-        }
-        if self.visiting.contains(&var_def) {
-            return Err(ConstError {
+        match self.db.const_value(id) {
+            Ok(value) => Ok(value),
+            Err(kind @ (ConstErrorKind::NotConstant | ConstErrorKind::Cyclic(_))) => Err(ConstError { expr, kind }),
+            Err(_) => Err(ConstError {
                 expr,
-                kind: ConstErrorKind::Cyclic(var_def),
-            });
+                kind: ConstErrorKind::Foreign,
+            }),
         }
-        let Some(init) = data.init else {
-            return Err(self.not_constant(expr));
-        };
-        let resolver = Resolver::for_declaration(self.db, var_def);
-        let mut visiting = std::mem::take(&mut self.visiting);
-        visiting.push(var_def);
-        let mut child = ConstEval {
-            db: self.db,
-            store: &data.syntax_store,
-            resolver: &resolver,
-            expr_scopes: None,
-            expr_orders: None,
-            visiting,
-        };
-        let value = child.eval(init);
-        child.visiting.pop();
-        self.visiting = child.visiting;
-        value.map_err(|mut error| {
-            error.expr = expr;
-            match error.kind {
-                // A referenced non-constant makes this use non-constant too —
-                // solc reports at both declarations. Evaluation failures are
-                // the child's own: its const-init check owns them.
-                ConstErrorKind::NotConstant | ConstErrorKind::Cyclic(_) => {}
-                _ => error.kind = ConstErrorKind::Foreign,
-            }
-            error
-        })
     }
 
     /// `T(x)` — evaluates `x` to a `ConstValue`, then applies the target

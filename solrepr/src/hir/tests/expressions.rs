@@ -25,6 +25,55 @@ fn value_array_access_without_an_index_is_reported() {
     );
 }
 
+/// Index expressions are ordinary value conversions: arrays and fixed bytes expect
+/// `uint256`, while a mapping expects its key type. Widening integer indices convert;
+/// booleans and narrowing integer keys do not.
+#[test]
+fn index_expressions_convert_to_the_base_index_type() {
+    let (db, file) = make_test_db(
+        r#"
+            contract C {
+                mapping(uint8 => uint256) small;
+                mapping(address => uint256) byAddress;
+                mapping(string => uint256) byString;
+                function ok(uint8 i, address a, string memory s) external {
+                    uint256[] memory values;
+                    bytes32 word;
+                    values[i];
+                    word[i];
+                    small[i];
+                    byAddress[a];
+                    byString[s];
+                }
+                function badArrayIndex(bool b) external {
+                    uint256[] memory values;
+                    values[b];
+                }
+                function badMappingKey(uint256 i) external {
+                    small[i];
+                }
+            }
+            "#,
+    );
+    let ok = named_function_inference(&db, file, "ok");
+    assert!(ok.diagnostics.is_empty(), "{:?}", codes(&ok));
+
+    for name in ["badArrayIndex", "badMappingKey"] {
+        let inference = named_function_inference(&db, file, name);
+        assert_eq!(
+            inference
+                .diagnostics
+                .iter()
+                .filter(|diagnostic| matches!(diagnostic, SemanticDiagnostic::TypeMismatch { .. }))
+                .count(),
+            1,
+            "{name}: {:?}",
+            codes(&inference),
+        );
+        assert_eq!(inference.diagnostics.len(), 1, "{name}: {:?}", codes(&inference));
+    }
+}
+
 #[test]
 fn value_tuples_produce_a_tuple_type() {
     let (db, file) = make_test_db(
@@ -517,16 +566,17 @@ fn ternary_lowers_every_branch_before_failing() {
 }
 
 /// Unary and update expressions keep their operator in HIR and type from their
-/// operand: `!` yields `bool`, `-` and `~` keep the operand's type, `++`/`--`
-/// yield the operand's type, and `delete` yields nothing.
+/// operand: `!` yields `bool`, `-` keeps a signed integer or fixed-point type,
+/// `~` keeps an integer or fixed-bytes type, `++`/`--` yield the operand's type,
+/// and `delete` yields nothing.
 #[test]
 fn unary_and_update_expressions_type_from_their_operand() {
     let (db, file) = make_test_db(
         r#"
             contract C {
-                function f(uint256 x, bool c) external pure {
+                function f(uint256 x, int256 sx, bool c) external pure {
                     bool a = !c;
-                    uint256 b = -x;
+                    int256 b = -sx;
                     uint256 d = ~x;
                     uint256 e = x++;
                     uint256 g = ++x;
@@ -557,13 +607,187 @@ fn unary_and_update_expressions_type_from_their_operand() {
         .collect::<Vec<_>>();
     assert_eq!(operators, ["!", "-", "~", "++", "++", "delete"]);
 
-    // `!x` on an unsigned is not a `bool`, so the conversion is refused.
+    // `!x` on an unsigned is not a `bool`, so the operator rule refuses it.
     let bad = named_function_inference(&db, file, "bad");
     assert!(
-        bad.diagnostics.iter().any(|d| matches!(d, SemanticDiagnostic::TypeMismatch { .. })),
+        failure_messages(&bad).iter().any(|message| message.contains("cannot be applied")),
         "{:?}",
         codes(&bad)
     );
+}
+
+fn operator_inference(source: &str) -> triomphe::Arc<Inference> {
+    let (db, file) = make_test_db(source);
+    named_function_inference(&db, file, "f")
+}
+
+fn assert_operator_accepted(sources: &[&str]) {
+    for source in sources {
+        let inference = operator_inference(source);
+        assert!(inference.diagnostics.is_empty(), "{source}: {:?}", codes(&inference));
+    }
+}
+
+fn assert_operator_rejected(sources: &[&str]) {
+    for source in sources {
+        let inference = operator_inference(source);
+        assert_eq!(inference.diagnostics.len(), 1, "{source}: {:?}", codes(&inference));
+        assert!(
+            failure_messages(&inference)
+                .iter()
+                .any(|message| message.contains("cannot be applied")),
+            "{source}: {:?}",
+            codes(&inference)
+        );
+    }
+}
+
+/// Logical and equality operators admit only their comparable value kinds:
+/// bool for `&&`/`||`, and a common type for `==`/`!=` and comparisons.
+/// Reference types, non-value types, and mixed categories have no operator.
+#[test]
+fn logical_and_comparison_operators_admit_comparable_values() {
+    assert_operator_accepted(&[
+        "contract C { function f(bool a, bool b) external pure { a && b; a || b; a == b; a != b; } }",
+        "contract C { function f(address a, address b) external pure { a == b; a < b; } }",
+        "contract C { enum E { A, B } function f(E a, E b) external pure { a == b; } }",
+        "contract C { function f(C a, C b) external pure { a == b; } }",
+        "contract C { function f(bytes32 a, bytes32 b) external pure { a == b; a < b; } }",
+        "contract C { function f(uint256 a, uint256 b) external pure { a == b; a < b; } }",
+        "contract C { function f(int256 a, int256 b) external pure { a == b; } }",
+        "contract C { function f() external pure { bool a = 1 < 2; bool b = 1.5 < 2; bool c = 1 == 1; } }",
+        "contract C { function f(uint8 x) external pure { bool a = 1 == x; bool b = 1 < x; } }",
+        // External function pointers compare; two declarations of one shape have a common type.
+        "contract C { function g() external {} function f() external view { this.g == this.g; } }",
+        "contract C { function g(uint256) external {} function h(uint256) external {} function f() external view { this.g == this.h; } }",
+    ]);
+    assert_operator_rejected(&[
+        "contract C { function f(uint256 a, bool b) external pure { a && b; } }",
+        "contract C { function f(bool a, uint256 b) external pure { a && b; } }",
+        "contract C { function f(bool a, bool b) external pure { a + b; } }",
+        "contract C { function f(bool a, bool b) external pure { a & b; } }",
+        "contract C { function f(uint256 a, bool b) external pure { a == b; } }",
+        "contract C { function f(uint256 a, bytes32 b) external pure { a == b; } }",
+        "contract C { function f(uint8 x) external pure { bool a = -1 == x; } }",
+        "contract C { function f(bytes memory a, bytes memory b) external pure { a == b; } }",
+        "contract C { function f(string memory a, string memory b) external pure { a == b; } }",
+        "contract C { struct S { uint x; } function f(S memory a, S memory b) external pure { a == b; } }",
+        "contract C { function f(uint256[] memory a, uint256[] memory b) external pure { a == b; } }",
+        "contract C { enum E { A, B } function f(E a, E b) external pure { a + b; } }",
+        "contract C { function f(address a, address b) external pure { a + b; } }",
+        "contract C { function f(address a, address b) external pure { a & b; } }",
+        "contract C { function g() internal {} function f() external { g == g; } }",
+        // An event, error or modifier is a `Callable` but not a function pointer,
+        // so equality does not admit it.
+        "contract C { event Ev(uint256); function f() external { Ev == Ev; } }",
+        "contract C { error Er(uint256); function f() external { Er == Er; } }",
+        "contract C { modifier m() { _; } function f() external { m == m; } }",
+    ]);
+}
+
+/// Arithmetic and bitwise operators require matching value categories:
+/// integers with integers, fixed bytes with fixed bytes. References, bools,
+/// addresses, and fixed bytes do not take arithmetic.
+#[test]
+fn arithmetic_and_bitwise_operators_admit_their_categories() {
+    assert_operator_accepted(&[
+        "contract C { function f(uint256 a, uint256 b) external pure { a + b; a - b; a * b; a / b; a % b; a & b; a | b; a ^ b; } }",
+        "contract C { function f(int256 a, int256 b) external pure { a + b; a & b; } }",
+        "contract C { function f(bytes32 a, bytes32 b) external pure { a & b; a | b; a ^ b; } }",
+        "contract C { function f(uint8 a, uint16 b) external pure { a + b; } }",
+        "contract C { function f(uint8 a) external pure { a + 300; 300 + a; } }",
+    ]);
+    assert_operator_rejected(&[
+        "contract C { function f(bytes32 a, bytes32 b) external pure { a + b; } }",
+        "contract C { function f(bytes32 a, uint256 b) external pure { a & b; } }",
+        "contract C { function f(uint256 a, bytes32 b) external pure { a & b; } }",
+        "contract C { function f(bool a, bool b) external pure { a | b; } }",
+        "contract C { function f(uint8 a, int8 b) external pure { a + b; } }",
+        "contract C { function f(uint8 a) external pure { -1 + a; } }",
+        "contract C { function f(uint256 a, bool b) external pure { a + b; } }",
+        "contract C { function f(uint256 a) external pure { a + 1.5; } }",
+        "contract C { function f(uint256 a) external pure { a & 1.5; } }",
+        "contract C { function f(bytes32 a) external pure { a & 1.5; } }",
+    ]);
+}
+
+/// Shifts and exponentiation take an unsigned integer amount, and the result
+/// follows the base rather than the amount.
+#[test]
+fn shifts_and_exponents_take_unsigned_integer_amounts() {
+    assert_operator_accepted(&[
+        "contract C { function f(uint256 a, uint256 b) external pure { a << b; a >> b; a ** b; } }",
+        "contract C { function f(int256 a, uint256 b) external pure { a << b; a >> b; } }",
+        "contract C { function f(bytes32 a, uint256 b) external pure { a << b; a >> b; } }",
+        "contract C { function f(uint8 a) external pure { a << 1; a >> 1; a ** 2; } }",
+        "contract C { function f(uint256 a) external pure { 2 << a; 2 ** a; } }",
+        // Two literals defer to the evaluator, and it folds negative exponents.
+        "contract C { function f() external pure { 2 ** -1; 10 ** -18; 1 << 2; } }",
+    ]);
+    assert_operator_rejected(&[
+        "contract C { function f(uint256 a) external pure { a << int256(1); } }",
+        "contract C { function f(uint256 a) external pure { a >> int256(1); } }",
+        "contract C { function f(uint256 a) external pure { a << true; } }",
+        "contract C { function f(uint256 a) external pure { a << 1.5; } }",
+        "contract C { function f(uint256 a) external pure { a ** int256(2); } }",
+        "contract C { function f(uint256 a) external pure { a ** -1; } }",
+        "contract C { function f(uint256 a) external pure { a ** 1.5; } }",
+        "contract C { function f(bytes32 a, int256 b) external pure { a << b; } }",
+        "contract C { function f(bool a, uint256 b) external pure { a << b; } }",
+        "contract C { function f(uint256 a, bytes32 b) external pure { a ** b; } }",
+    ]);
+}
+
+/// Two literals defer operator legality to the evaluator, so a fold that cannot
+/// produce a value is the rejection — a fractional exponent or shift amount has
+/// no exact result, and a negative shift amount is meaningless.
+#[test]
+fn literal_pairs_reject_unfoldable_shift_and_exponent_amounts() {
+    for source in [
+        "contract C { function f() external pure { 2 ** 1.5; } }",
+        "contract C { function f() external pure { 1 << -1; } }",
+        "contract C { function f() external pure { 1 << 1.5; } }",
+    ] {
+        let inference = operator_inference(source);
+        assert_eq!(inference.diagnostics.len(), 1, "{source}: {:?}", codes(&inference));
+    }
+}
+
+/// Unary negation is signed-only, bitwise negation takes integers or fixed
+/// bytes, and increment/decrement take numeric lvalues.
+#[test]
+fn unary_and_update_operators_admit_numeric_operands() {
+    assert_operator_accepted(&[
+        "contract C { function f(int256 a, uint256 b, bytes32 c, bool d) external pure { -a; ~a; ~b; ~c; !d; a++; --a; b++; } }",
+    ]);
+    assert_operator_rejected(&[
+        "contract C { function f(uint256 a) external pure { -a; } }",
+        "contract C { function f(address a) external pure { -a; } }",
+        "contract C { function f(bytes32 a) external pure { -a; } }",
+        "contract C { function f(bool a) external pure { ~a; } }",
+        "contract C { function f(uint256 a) external pure { !a; } }",
+        "contract C { function f(bool a) external pure { a++; } }",
+        "contract C { function f(bytes32 a) external pure { a++; } }",
+        "contract C { function f(address a) external pure { a++; } }",
+        "contract C { function f(uint256[] memory a) external pure { a++; } }",
+    ]);
+}
+
+/// A compound assignment applies the same operator rule before checking that
+/// the right side can be written back into the target.
+#[test]
+fn compound_assignments_use_the_binary_operand_rules() {
+    assert_operator_accepted(&[
+        "contract C { function f(uint256 a, uint256 b, uint8 c, bytes32 d, bytes32 e) external pure { a += b; a -= b; a *= b; a /= b; a %= b; a &= b; a |= b; a ^= b; a <<= b; c <<= a; d &= e; } }",
+    ]);
+    assert_operator_rejected(&[
+        "contract C { function f(bool a, bool b) external pure { a += b; } }",
+        "contract C { function f(bytes32 a, bytes32 b) external pure { a += b; } }",
+        "contract C { function f(address a, address b) external pure { a += b; } }",
+        "contract C { function f(uint256 a, int256 b) external pure { a <<= b; } }",
+        "contract C { function f(uint256 a, bool b) external pure { a <<= b; } }",
+        "contract C { function f(uint256 a, bytes32 b) external pure { a &= b; } }",
+    ]);
 }
 
 // ── Comments inside expressions ─────────────────────────────────────────
@@ -1320,10 +1544,8 @@ fn unresolved_return_parts_do_not_cascade() {
     );
 }
 
-/// A returned value is a value first: a bare overload set has no value to
-/// return, so the `Rvalue` rule fires and the conversion check (which would
-/// see only `Invalid`) stays quiet (solc: "No matching declaration found
-/// after variable lookup").
+/// A returned overload set is rejected by the return type conversion itself:
+/// one mismatch names the set, and the already-computed value is not converted twice.
 #[test]
 fn a_bare_overload_set_cannot_be_returned() {
     let (db, file) = make_test_db(
@@ -1338,8 +1560,8 @@ fn a_bare_overload_set_cannot_be_returned() {
     let g = named_function_inference(&db, file, "g");
     assert!(
         g.diagnostics.iter().any(|d| matches!(d,
-            SemanticDiagnostic::InferenceFailure { message, .. }
-                if message.contains("no matching declaration"))),
+            SemanticDiagnostic::TypeMismatch { actual, .. }
+                if matches!(actual.kind(&db), TyKind::Overload))),
         "{:?}",
         codes(&g),
     );
@@ -1552,4 +1774,273 @@ fn a_fallback_declares_its_return_parameters() {
     );
     let codes: Vec<_> = collect_diagnostics(&db, file).iter().map(|diagnostic| diagnostic.code).collect();
     assert!(codes.contains(&DiagnosticCode::TypeMismatch), "{codes:?}",);
+}
+
+/// A paren is a destructuring target of one: `(a) = 5` writes `a`, `(a)++`
+/// writes through it, and `((a)) = (5)` nests. solc accepts all four.
+#[test]
+fn a_parenthesized_target_is_still_an_lvalue() {
+    let (db, file) = make_test_db(
+        r#"
+            contract C {
+                uint256 a;
+                function f() external {
+                    (a) = 5;
+                    (a)++;
+                    ((a)) = 5;
+                    ((a)) = (5);
+                }
+            }
+            "#,
+    );
+    let inference = named_function_inference(&db, file, "f");
+    assert!(inference.diagnostics.is_empty(), "{:?}", codes(&inference));
+}
+
+/// `(1 + 2) * 3` folds through the paren — the operand is a constant, so the
+/// product is `int_const 9`, not a plain integer type.
+#[test]
+fn a_parenthesized_operand_still_folds() {
+    let (db, file) = make_test_db(
+        r#"
+            contract C {
+                function f() external pure returns (uint256) {
+                    return (1 + 2) * 3;
+                }
+            }
+            "#,
+    );
+    let inference = named_function_inference(&db, file, "f");
+    assert!(inference.diagnostics.is_empty(), "{:?}", codes(&inference));
+    assert!(
+        expr_results(&inference).any(|(_, ty, _)| matches!(ty.kind(&db), TyKind::Literal(LiteralKind::Int { .. }))),
+        "expected `(1 + 2) * 3` to stay a literal"
+    );
+}
+
+/// A paren over a call denotes the call's *result*, so `(ptr())(1)` calls the
+/// returned pointer. `ptr` takes no arguments, so reading the paren as a call
+/// of `ptr` would report an argument-count error; solc accepts it.
+#[test]
+fn a_parenthesized_call_result_is_called_as_a_pointer() {
+    let (db, file) = make_test_db(
+        r#"
+            contract C {
+                function only(uint256) internal pure {}
+                function ptr() internal pure returns (function(uint256) internal) { return only; }
+                function f() external {
+                    (ptr())(1);
+                }
+            }
+            "#,
+    );
+    let inference = named_function_inference(&db, file, "f");
+    assert!(inference.diagnostics.is_empty(), "{:?}", codes(&inference));
+}
+
+/// A paren over a type name denotes that type, so a cast still casts.
+#[test]
+fn a_parenthesized_type_name_still_casts() {
+    let (db, file) = make_test_db(
+        r#"
+            contract C {
+                function f(address x) external {
+                    uint160 n = (uint160)(x);
+                }
+            }
+            "#,
+    );
+    let inference = named_function_inference(&db, file, "f");
+    assert!(inference.diagnostics.is_empty(), "{:?}", codes(&inference));
+}
+
+/// The write charge survives the paren: `(a) = 5` still mutates state, so a
+/// `pure` function is rejected exactly as it is for `a = 5`.
+#[test]
+fn a_parenthesized_write_still_charges_the_state_effect() {
+    for source in [
+        "contract C { uint256 a; function f() external pure { a = 5; } }",
+        "contract C { uint256 a; function f() external pure { (a) = 5; } }",
+    ] {
+        let (db, file) = make_test_db(source);
+        let inference = named_function_inference(&db, file, "f");
+        assert!(
+            inference
+                .diagnostics
+                .iter()
+                .any(|diagnostic| matches!(diagnostic, SemanticDiagnostic::StateMutability { .. })),
+            "{source}: {:?}",
+            codes(&inference)
+        );
+    }
+}
+
+/// The fold is exact, not width arithmetic: `-64` and `-128` fit `int8` while
+/// `-129` does not, and `128`/`200` are both 8 bits wide yet negate to 7 and 8.
+/// A fold that only saw the operand's width would reject the first two.
+#[test]
+fn a_negated_literal_keeps_its_exact_width() {
+    for (source, accepted) in [
+        ("contract C { function f() external pure returns (int8) { return -(64); } }", true),
+        ("contract C { function f() external pure returns (int8) { return -(128); } }", true),
+        ("contract C { function f() external pure returns (int8) { return -(129); } }", false),
+    ] {
+        let (db, file) = make_test_db(source);
+        let inference = named_function_inference(&db, file, "f");
+        assert_eq!(inference.diagnostics.is_empty(), accepted, "{source}: {:?}", codes(&inference));
+    }
+}
+
+/// A unary operator folds a constant operand of any shape, not just a bare
+/// literal: `-(1 + 1)` is `int_const -2` (solc 6359) while `-(-1)` is
+/// `int_const 1` and `~(-1)` is `int_const 0`, both of which convert.
+#[test]
+fn a_unary_operator_folds_a_constant_operand() {
+    for (source, accepted) in [
+        (
+            "contract C { function f() external pure returns (uint8) { return -(1 + 1); } }",
+            false,
+        ),
+        ("contract C { function f() external pure returns (uint8) { return -(-1); } }", true),
+        ("contract C { function f() external pure returns (uint8) { return ~(-1); } }", true),
+        ("contract C { function f() external pure returns (int8) { return ~(-2); } }", true),
+        (
+            "contract C { function f() external pure returns (int8) { return -(-(64)); } }",
+            true,
+        ),
+    ] {
+        let (db, file) = make_test_db(source);
+        let inference = named_function_inference(&db, file, "f");
+        assert_eq!(inference.diagnostics.is_empty(), accepted, "{source}: {:?}", codes(&inference));
+    }
+}
+
+/// `-(1)` folds to `int_const -1` through the paren, so it does not convert to
+/// an unsigned type — exactly as `-1` does not.
+#[test]
+fn a_parenthesized_literal_still_folds_under_a_unary_operator() {
+    for source in [
+        "contract C { function f() external pure { uint8 x = -1; } }",
+        "contract C { function f() external pure { uint8 x = -(1); } }",
+    ] {
+        let (db, file) = make_test_db(source);
+        let inference = named_function_inference(&db, file, "f");
+        assert!(
+            inference
+                .diagnostics
+                .iter()
+                .any(|diagnostic| matches!(diagnostic, SemanticDiagnostic::TypeMismatch { .. })),
+            "{source}: {:?}",
+            codes(&inference)
+        );
+    }
+}
+
+/// A paren is the same receiver, so `(type(uint256)).max` is still the
+/// constant `2**256 - 1`.
+#[test]
+fn a_parenthesized_meta_type_still_folds() {
+    let (db, file) = make_test_db("contract C { uint256 constant MAX = (type(uint256)).max; }");
+    let inference = var_inference(&db, file, "MAX");
+    assert!(inference.diagnostics.is_empty(), "{:?}", codes(&inference));
+}
+
+/// A hole is a hole through a paren: `g((a,))` is solc's "tuple component
+/// cannot be empty".
+#[test]
+fn a_hole_inside_a_paren_is_reported() {
+    let (db, file) = make_test_db(
+        r#"
+            contract C {
+                function g(uint256) internal pure {}
+                function f(uint256 a) external {
+                    g((a,));
+                }
+            }
+            "#,
+    );
+    let inference = named_function_inference(&db, file, "f");
+    assert!(
+        inference.diagnostics.iter().any(|diagnostic| matches!(
+            diagnostic,
+            SemanticDiagnostic::InferenceFailure { message, .. }
+                if message.contains("tuple component cannot be empty")
+        )),
+        "{:?}",
+        codes(&inference)
+    );
+}
+
+/// `E((5))` is out of range exactly as `E(5)` is (solc 9640): the conversion
+/// reads its literal through the paren.
+#[test]
+fn an_enum_conversion_reads_its_literal_through_a_paren() {
+    let (db, file) = make_test_db(
+        r#"
+            contract C {
+                enum E { A, B }
+                function f() external pure {
+                    E e = E((5));
+                }
+            }
+            "#,
+    );
+    let inference = named_function_inference(&db, file, "f");
+    assert!(
+        inference
+            .diagnostics
+            .iter()
+            .any(|diagnostic| matches!(diagnostic, SemanticDiagnostic::InvalidExplicitConversion { .. })),
+        "{:?}",
+        codes(&inference)
+    );
+}
+
+/// A `try` clause's bindings are its own: the `returns` variables live in the
+/// success clause, and each catch clause's parameters live in that clause. The
+/// grammar gives both lists no node of their own, so the split is the body map's.
+#[test]
+fn try_clause_bindings_belong_to_their_own_clause() {
+    let g = "function g() external returns (uint256) { return 1; }";
+    for source in [
+        format!("contract C {{ {g} function f() external {{ try this.g() returns (uint256 v) {{ uint256 x = v; }} catch {{ }} }} }}"),
+        format!(
+            "contract C {{ {g} function f() external {{ try this.g() {{ }} catch Error(string memory reason) {{ string memory r = reason; }} }} }}"
+        ),
+        format!(
+            "contract C {{ {g} function f() external {{ try this.g() {{ }} catch (bytes memory data) {{ bytes memory d = data; }} }} }}"
+        ),
+    ] {
+        let (db, file) = make_test_db(&source);
+        let diagnostics = collect_diagnostics(&db, file);
+        assert!(diagnostics.is_empty(), "{source}: {diagnostics:?}");
+    }
+
+    for (source, name) in [
+        (
+            format!("contract C {{ {g} function f() external {{ try this.g() returns (uint256 v) {{ }} catch {{ uint256 x = v; }} }} }}"),
+            "v",
+        ),
+        (
+            format!(
+                "contract C {{ {g} function f() external {{ try this.g() {{ }} catch Error(string memory reason) {{ }} catch (bytes memory data) {{ string memory r = reason; }} }} }}"
+            ),
+            "reason",
+        ),
+        (
+            format!(
+                "contract C {{ {g} function f() external {{ try this.g() returns (uint256 v) {{ bytes memory x = data; }} catch (bytes memory data) {{ }} }} }}"
+            ),
+            "data",
+        ),
+    ] {
+        let (db, file) = make_test_db(&source);
+        let diagnostics = collect_diagnostics(&db, file);
+        assert!(
+            diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.message.contains(&format!("unresolved name `{name}`"))),
+            "{source}: {diagnostics:?}"
+        );
+    }
 }

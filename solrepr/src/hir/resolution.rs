@@ -6,49 +6,26 @@ use crate::hir::builtins::{Builtin, BuiltinField, BuiltinFn, BuiltinTy, CREATION
 use crate::hir::exprs::{Literal, Name};
 use crate::hir::item_data::{FieldId, VariantId};
 use crate::hir::syntax_store::SyntaxStore;
-use crate::hir::types::{CallKind, Fn, Type, ViaTypeKind, Visibility, def_to_type};
-use crate::ir::def_map::{CallableDefId, DefId};
+use crate::hir::types::{CallKind, Callee, Fn, Type, ViaTypeKind, Visibility, def_to_type};
+use crate::ir::def_map::DefId;
 use crate::salsa::{FileId, HirDb};
 
 // ── Callable ──────────────────────────────────────────────────────────────
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub enum CallableOrigin {
-    Def(CallableDefId),
-    Allocation(Type),
-    Builtin(BuiltinFn),
-}
-
-impl CallableOrigin {
-    /// The origin of a call reached through `def`, if `def` names something
-    /// callable at all.
-    fn from_def(def: DefId) -> Option<Self> {
-        CallableDefId::try_from(def).ok().map(Self::Def)
-    }
-
-    pub fn is_constructor(self) -> bool {
-        matches!(self, Self::Def(CallableDefId::Constructor(_)))
-    }
-
-    pub fn is_error(self) -> bool {
-        matches!(self, Self::Def(CallableDefId::Error(_)))
-    }
-
-    pub fn is_event(self) -> bool {
-        matches!(self, Self::Def(CallableDefId::Event(_)))
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Callable {
-    origin: CallableOrigin,
+    callee: Callee,
     kind: CallKind,
 }
 
 impl Callable {
+    pub fn new(callee: Callee, kind: CallKind) -> Self {
+        Self { callee, kind }
+    }
+
     pub fn new_direct(def: DefId) -> Self {
         Self {
-            origin: CallableOrigin::from_def(def).expect("the resolver only builds callables from callable defs"),
+            callee: Callee::from_def(def).expect("the resolver only builds callables from callable defs"),
             kind: CallKind::Direct,
         }
     }
@@ -56,7 +33,7 @@ impl Callable {
     pub fn new_builtin(builtin: BuiltinFn) -> Self {
         let kind = builtin.callkind();
         Self {
-            origin: CallableOrigin::Builtin(builtin),
+            callee: Callee::Builtin(builtin),
             kind,
         }
     }
@@ -64,7 +41,7 @@ impl Callable {
     /// An externally-accessed function value — `this.f`, `c.f`.
     pub fn new_external(id: FunctionId) -> Self {
         Self {
-            origin: CallableOrigin::Def(CallableDefId::Function(id)),
+            callee: Callee::Function(id),
             kind: CallKind::External,
         }
     }
@@ -72,28 +49,28 @@ impl Callable {
     /// A public state-variable getter (`c.x()`).
     pub fn new_getter(id: VarId) -> Self {
         Self {
-            origin: CallableOrigin::Def(CallableDefId::Getter(id)),
+            callee: Callee::Getter(id),
             kind: CallKind::External,
         }
     }
 
     pub fn new_constructor(id: ContractId) -> Self {
         Self {
-            origin: CallableOrigin::Def(CallableDefId::Constructor(id)),
+            callee: Callee::Constructor(id),
             kind: CallKind::Direct,
         }
     }
 
     pub fn new_allocation(ty: Type) -> Self {
         Self {
-            origin: CallableOrigin::Allocation(ty),
+            callee: Callee::Allocation(ty),
             kind: CallKind::Direct,
         }
     }
 
     pub fn new_bound(def: DefId) -> Self {
         Self {
-            origin: CallableOrigin::from_def(def).expect("a `using` entry only binds callable defs"),
+            callee: Callee::from_def(def).expect("a `using` entry only binds callable defs"),
             kind: CallKind::Bound,
         }
     }
@@ -101,7 +78,7 @@ impl Callable {
     /// Re-tag with the kind the resolver computed for the access path this
     /// callable was reached on.
     pub fn with_kind(&self, kind: CallKind) -> Self {
-        Self { origin: self.origin, kind }
+        Self { callee: self.callee, kind }
     }
 
     pub fn kind(&self) -> CallKind {
@@ -113,10 +90,10 @@ impl Callable {
     }
 
     pub fn options(&self) -> Option<&'static [BuiltinField]> {
-        match &self.origin {
-            CallableOrigin::Def(CallableDefId::Constructor(_)) => Some(CREATION_CALL_OPTIONS),
-            _ if self.is_external() => Some(match &self.origin {
-                CallableOrigin::Builtin(b) => b.options(),
+        match self.callee {
+            Callee::Constructor(_) => Some(CREATION_CALL_OPTIONS),
+            _ if self.is_external() => Some(match self.callee {
+                Callee::Builtin(b) => b.options(),
                 _ => EXTERNAL_CALL_OPTIONS,
             }),
             _ => None,
@@ -135,10 +112,10 @@ impl Callable {
 
     pub fn is_invocable(&self, db: &dyn HirDb) -> bool {
         match self.kind {
-            CallKind::ViaType(ViaTypeKind::NonLibrary) => !matches!(self.origin, CallableOrigin::Def(CallableDefId::Function(_))),
-            CallKind::ViaType(ViaTypeKind::Library) => !matches!(self.origin, CallableOrigin::Def(CallableDefId::Modifier(_))),
-            CallKind::Base(_) => match self.origin {
-                CallableOrigin::Def(CallableDefId::Function(id)) => {
+            CallKind::ViaType(ViaTypeKind::NonLibrary) => !matches!(self.callee, Callee::Function(_)),
+            CallKind::ViaType(ViaTypeKind::Library) => !matches!(self.callee, Callee::Modifier(_)),
+            CallKind::Base(_) => match self.callee {
+                Callee::Function(id) => {
                     let data = db.function_data(id);
                     matches!(data.vis, Visibility::Internal | Visibility::Public) && data.has_body
                 }
@@ -149,28 +126,24 @@ impl Callable {
     }
 
     pub fn is_getter(&self) -> bool {
-        matches!(self.origin, CallableOrigin::Def(CallableDefId::Getter(_)))
+        matches!(self.callee, Callee::Getter(_))
     }
 
     /// The declaration this callable names.
     pub fn def(&self) -> Option<DefId> {
-        match self.origin {
-            CallableOrigin::Def(id) => Some(id.into()),
-            // An allocation names no declaration, and a builtin has none to
-            // navigate to.
-            CallableOrigin::Allocation(_) | CallableOrigin::Builtin(_) => None,
-        }
+        // An allocation names no declaration, and a builtin has none to navigate to.
+        self.callee.def_id()
     }
 
     pub fn builtin(&self) -> Option<BuiltinFn> {
-        match &self.origin {
-            CallableOrigin::Builtin(b) => Some(*b),
+        match self.callee {
+            Callee::Builtin(b) => Some(b),
             _ => None,
         }
     }
 
-    pub fn origin(&self) -> &CallableOrigin {
-        &self.origin
+    pub fn callee(&self) -> Callee {
+        self.callee
     }
 
     /// Number of implicit receiver arguments (0 or 1).
@@ -179,8 +152,8 @@ impl Callable {
     }
 
     pub fn schema(&self) -> ParamSchema {
-        match &self.origin {
-            CallableOrigin::Builtin(b) => b.schema(),
+        match self.callee {
+            Callee::Builtin(b) => b.schema(),
             _ => ParamSchema::Fixed,
         }
     }
@@ -197,12 +170,12 @@ impl Callable {
     /// against an implicit constructor — which is not the same answer.
     pub fn named_parameters(&self, db: &dyn HirDb) -> Option<Box<[(LocalId, Name, String)]>> {
         let skip = self.bound() as usize;
-        let params = match &self.origin {
-            CallableOrigin::Def(CallableDefId::Function(id)) => {
-                let data = db.function_data(*id);
+        let params = match self.callee {
+            Callee::Function(id) => {
+                let data = db.function_data(id);
                 collect(&data.syntax_store, &data.parameters, data.args[skip..].iter().copied())?
             }
-            CallableOrigin::Def(CallableDefId::Constructor(id)) => match db.contract_data(*id).constructor {
+            Callee::Constructor(id) => match db.contract_data(id).constructor {
                 // The implicit default constructor takes no arguments.
                 None => Box::default(),
                 Some(ctor) => {
@@ -210,19 +183,19 @@ impl Callable {
                     collect(&data.syntax_store, &data.parameters, data.args[skip..].iter().copied())?
                 }
             },
-            CallableOrigin::Def(CallableDefId::Event(id)) => {
-                let data = db.event_data(*id);
+            Callee::Event(id) => {
+                let data = db.event_data(id);
                 collect(&data.syntax_store, &data.parameters, data.parameters.iter().map(|(id, _)| id))?
             }
-            CallableOrigin::Def(CallableDefId::Error(id)) => {
-                let data = db.error_data(*id);
+            Callee::Error(id) => {
+                let data = db.error_data(id);
                 collect(&data.syntax_store, &data.parameters, data.parameters.iter().map(|(id, _)| id))?
             }
-            CallableOrigin::Def(CallableDefId::Modifier(id)) => {
-                let data = db.modifier_data(*id);
+            Callee::Modifier(id) => {
+                let data = db.modifier_data(id);
                 collect(&data.syntax_store, &data.parameters, data.parameters.iter().map(|(id, _)| id))?
             }
-            CallableOrigin::Def(CallableDefId::Getter(_)) | CallableOrigin::Builtin(_) | CallableOrigin::Allocation(_) => return None,
+            Callee::Getter(_) | Callee::Builtin(_) | Callee::Allocation(_) => return None,
         };
         Some(params)
     }

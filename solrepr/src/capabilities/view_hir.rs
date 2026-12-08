@@ -325,6 +325,10 @@ fn print_expr_tree(id: ExprId, store: &SyntaxStore, ranges: &HashMap<ExprId, Nod
                 print_expr_tree(*elem, store, ranges, indent + 1, out);
             }
         }
+        Expr::Paren { inner } => {
+            writeln!(out, "{pad}Paren{loc}").ok();
+            print_expr_tree(*inner, store, ranges, indent + 1, out);
+        }
         Expr::Tuple(elems) => {
             writeln!(out, "{pad}Tuple{loc}").ok();
             for elem in elems.iter() {
@@ -351,6 +355,16 @@ fn print_expr_tree(id: ExprId, store: &SyntaxStore, ranges: &HashMap<ExprId, Nod
                 writeln!(out, "{pad}  name: \"{}\"", store.key_name(arg.key)).ok();
                 print_expr_tree(arg.value, store, ranges, indent + 2, out);
             }
+        }
+        Expr::Try { attempt, clauses, .. } => {
+            writeln!(out, "{pad}Try{loc}").ok();
+            print_expr_tree(*attempt, store, ranges, indent + 1, out);
+            for clause in clauses.iter() {
+                print_expr_tree(*clause, store, ranges, indent + 1, out);
+            }
+        }
+        Expr::CatchClause { name, .. } => {
+            writeln!(out, "{pad}CatchClause{loc} {}", name.as_deref().unwrap_or("")).ok();
         }
     }
 }

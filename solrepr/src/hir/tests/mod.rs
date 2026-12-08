@@ -29,6 +29,7 @@ mod resolver_helpers;
 mod resolver_members;
 mod resolver_names;
 mod signatures;
+mod try_catch;
 mod types;
 
 /// A `(source, predicate)` pair for a rejection table.

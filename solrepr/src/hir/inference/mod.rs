@@ -2,10 +2,12 @@ mod call_checker;
 mod const_eval;
 mod declarations;
 mod lower;
+mod operators;
 mod tables;
+mod try_checker;
 mod usage;
 
-use const_eval::ConstError;
+use const_eval::{ConstCache, ConstError};
 pub use const_eval::{ConstErrorKind, ConstValue, const_value};
 use num_bigint::BigInt;
 pub use tables::Inference;
@@ -19,7 +21,7 @@ use crate::hir::resolution::{Field as ResolvedField, Resolution};
 use crate::hir::resolver::Resolver;
 use crate::hir::syntax_store::SemanticStore;
 use crate::hir::types::Primitive::FixedBytes;
-use crate::hir::types::{LiteralKind, Location, Mutability, Primitive, RefKind, Ty, TyKind, Type, VariableKind};
+use crate::hir::types::{Location, Mutability, Primitive, RefKind, Ty, TyKind, Type, VariableKind};
 use crate::ir::def_map::{DefId, TypeDefId};
 use crate::salsa::HirDb;
 
@@ -44,6 +46,7 @@ pub struct Inferer<'db, 'store> {
     def: DefId,
     input: SemanticStore<'store>,
     tables: Inference,
+    const_cache: ConstCache,
     sink: DiagnosticSink,
     resolver: Resolver<'db>,
 
@@ -86,6 +89,7 @@ impl<'db, 'store> Inferer<'db, 'store> {
             def,
             input,
             tables: Inference::empty(),
+            const_cache: ConstCache::new(),
             sink: DiagnosticSink::default(),
             resolver,
             mutability: match def {
@@ -251,7 +255,7 @@ impl<'db, 'store> Inferer<'db, 'store> {
                 ty.ty().upcast_from_kind(self.db, data.kind)
             }
             Resolution::Callable(callable) => self.callable_type(callable),
-            Resolution::Callables(_) => Ty::invalid(self.db),
+            Resolution::Callables(_) => Ty::new(self.db, TyKind::Overload),
             // An invalid type name stays contagious.
             Resolution::Type(ty) if ty.is_invalid(self.db) => Ty::invalid(self.db),
             Resolution::Type(ty) => Ty::new(self.db, TyKind::Type(*ty)),
@@ -366,55 +370,48 @@ impl<'db, 'store> Inferer<'db, 'store> {
             Expr::Binary { op, left, right } => {
                 let left_type = return_invalid!(self.infer_expr(left), self.db);
                 let right_type = return_invalid!(self.infer_expr(right), self.db);
-
-                // solc rejects a constant zero divisor everywhere, not just in
-                // constant contexts; const eval reports the same failure and the
-                // sink dedups it.
-                // solc rejects a literal zero divisor (2271) but accepts a typed zero, which reverts at
-                // runtime instead.
-                if matches!(op, BinaryOp::Div | BinaryOp::Mod)
-                    && Self::is_literal(self.db, right_type)
-                    && self.eval_const(right).is_ok_and(|value| value.is_zero())
-                {
-                    self.fail(
-                        SemanticId::Expr(expr),
-                        if matches!(op, BinaryOp::Mod) {
-                            "Modulo by zero."
-                        } else {
-                            "Division by zero."
-                        },
-                        (),
-                    );
+                let Some(result) = self.binary_operator_ty(op, left_type, right_type) else {
+                    return self.invalid_binary_operator(expr, op, left_type, right_type);
+                };
+                // A comparison's value is bool regardless of how the operands fold.
+                if matches!(
+                    op,
+                    BinaryOp::And | BinaryOp::Or | BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Gt | BinaryOp::Le | BinaryOp::Ge
+                ) {
+                    return result;
                 }
-
-                match op {
-                    BinaryOp::And
-                    | BinaryOp::Or
-                    | BinaryOp::Eq
-                    | BinaryOp::Ne
-                    | BinaryOp::Lt
-                    | BinaryOp::Gt
-                    | BinaryOp::Le
-                    | BinaryOp::Ge => Ty::primitive(self.db, Primitive::Boolean),
-                    _ => match (Self::is_literal(self.db, left_type), Self::is_literal(self.db, right_type)) {
-                        // Arithmetic over two literals folds to a literal kind, so the value's fitness decides the
-                        // conversion: `5 / 2` is `Rational`, `2 ** 256` needs 257 bits.
-                        (true, true) => self
-                            .folded_literal(expr)
-                            .map(|kind| Ty::new(self.db, TyKind::Literal(kind)))
-                            .unwrap_or(left_type),
-                        // One literal, one typed operand: the typed side is the result. Shifts and `**` are the
-                        // exception — their result follows the left operand.
-                        (true, false) if matches!(op, BinaryOp::Shl | BinaryOp::Shr | BinaryOp::Pow) => {
-                            let negative = matches!(left_type.kind(self.db), TyKind::Literal(LiteralKind::Int { neg: true, .. }));
-                            Ty::primitive(self.db, if negative { Primitive::Int(256) } else { Primitive::Uint(256) })
+                let right_literal = Self::is_literal(self.db, right_type);
+                if Self::is_literal(self.db, left_type) && right_literal {
+                    return match self.eval_const(expr) {
+                        Ok(value) => value
+                            .literal_kind()
+                            .map_or(Ty::invalid(self.db), |kind| Ty::new(self.db, TyKind::Literal(kind))),
+                        Err(error) => {
+                            self.report_const_error(error, "operator is not defined on these literals");
+                            Ty::invalid(self.db)
                         }
-                        (true, false) => right_type,
-                        //@TODO the common type for two typed operands; the left
-                        // operand stands in.
-                        _ => left_type,
-                    },
+                    };
                 }
+                // A typed dividend with a literal divisor is the only division the
+                // fold does not reach: `1 / 0` is const eval's own zero divisor.
+                if right_literal && matches!(op, BinaryOp::Div | BinaryOp::Mod) {
+                    match self.eval_const(right) {
+                        Ok(value) if value.is_zero() => {
+                            return self.fail(
+                                SemanticId::Expr(expr),
+                                if matches!(op, BinaryOp::Mod) {
+                                    "Modulo by zero."
+                                } else {
+                                    "Division by zero."
+                                },
+                                Ty::invalid(self.db),
+                            );
+                        }
+                        Ok(_) => {}
+                        Err(error) => self.report_const_error(error, "the divisor must be a constant"),
+                    }
+                }
+                result
             }
             Expr::Ternary { cond, then, els } => {
                 let expected = Ty::primitive(self.db, Primitive::Boolean);
@@ -443,40 +440,54 @@ impl<'db, 'store> Inferer<'db, 'store> {
                     self.check_lvalue(arg, None);
                     Ty::void(self.db)
                 }
-                UnaryOp::Not => {
-                    let expected = Ty::primitive(self.db, Primitive::Boolean);
-                    return_invalid!(self.expect_assignable(arg, expected), self.db);
-                    expected
-                }
-                // `-x`/`~x` keep the operand's type; on a literal the operator
-                // folds into the constant (`-1` is `int_const -1`).
-                UnaryOp::Neg | UnaryOp::BitNot => {
+                op => {
                     let arg_ty = self.check_rvalue(arg);
-                    match &self.input.store.exprs[arg] {
-                        Expr::Literal(literal) => literal
-                            .unary_kind(op)
-                            .map(|kind| Ty::new(self.db, TyKind::Literal(kind)))
-                            .unwrap_or(arg_ty),
-                        _ => arg_ty,
+                    let Some(result) = self.unary_operator_ty(op, arg_ty) else {
+                        return self.invalid_unary_operator(expr, op.as_str(), arg_ty);
+                    };
+                    if !Self::is_literal(self.db, arg_ty) {
+                        return result;
+                    }
+                    match self.eval_const(expr) {
+                        Ok(value) => value
+                            .literal_kind()
+                            .map_or(Ty::invalid(self.db), |kind| Ty::new(self.db, TyKind::Literal(kind))),
+                        Err(error) => {
+                            self.report_const_error(error, "operator is not defined on this literal");
+                            Ty::invalid(self.db)
+                        }
                     }
                 }
             },
-            Expr::Update { arg, .. } => self.check_lvalue(arg, None),
+            Expr::Update { op, arg } => {
+                let ty = self.check_lvalue(arg, None);
+                // The lvalue rule already spoke; do not add an operator error on top.
+                if ty.is_invalid(self.db) || self.lvalue_verdict(arg).is_err() || self.is_storage_pointer(ty) {
+                    return ty;
+                }
+                if self.update_operator_ty(ty).is_none() {
+                    return self.invalid_unary_operator(expr, op.as_str(), ty);
+                }
+                ty
+            }
             Expr::Assign { lhs, rhs, op } => {
                 // The replacement is inferred first: its type is what the lhs
                 // is checked against, and a storage-pointer rebind needs it.
                 let rhs_ty = self.check_rvalue(rhs);
                 let lhs_ty = self.check_lvalue(lhs, op.is_none().then_some(rhs_ty));
-                // A shift takes any integer on the right — solc accepts
-                // `int256 x; x <<= uint256(3)`, where `x += uint256(3)` is 7366.
-                if matches!(op, Some(BinaryOp::Shl | BinaryOp::Shr)) {
-                    let wide = [
-                        Ty::primitive(self.db, Primitive::Uint(256)),
-                        Ty::primitive(self.db, Primitive::Int(256)),
-                    ];
-                    if wide.iter().all(|target| rhs_ty.implicitly_converts_to(*target, self.db).is_none()) {
-                        return self.fail(SemanticId::Expr(rhs), "shift operand must be an integer", Ty::invalid(self.db));
-                    }
+                let Some(op) = op else {
+                    return_invalid!(self.expect_assignable(rhs, lhs_ty), self.db);
+                    return lhs_ty;
+                };
+                if lhs_ty.is_invalid(self.db) || rhs_ty.is_invalid(self.db) {
+                    return Ty::invalid(self.db);
+                }
+                if self.binary_operator_ty(op, lhs_ty, rhs_ty).is_none() {
+                    return self.invalid_binary_operator(expr, op, lhs_ty, rhs_ty);
+                }
+                // A shift keeps the target's type: `uint8 x; x <<= uint256(3)`
+                // needs no narrowing of the amount.
+                if matches!(op, BinaryOp::Shl | BinaryOp::Shr) {
                     return lhs_ty;
                 }
                 return_invalid!(self.expect_assignable(rhs, lhs_ty), self.db);
@@ -503,7 +514,27 @@ impl<'db, 'store> Inferer<'db, 'store> {
                         };
                         // The index is rvalue even when the access is in lvalue,
                         // so a state read there still counts.
-                        return_invalid!(self.infer_in(index, UsageContext::Empty), self.db);
+                        let index_ty = return_invalid!(self.infer_in(index, UsageContext::Empty), self.db);
+                        let expected = match kind {
+                            TyKind::Array { .. } | TyKind::Primitive(Primitive::Bytes) | TyKind::Primitive(FixedBytes(_)) => {
+                                Some(Ty::primitive(self.db, Primitive::Uint(256)))
+                            }
+                            TyKind::Mapping { key, .. } => Some(key.upcast(self.db).ty()),
+                            _ => None,
+                        };
+                        if let Some(expected) = expected
+                            && index_ty.implicitly_converts_to(expected, self.db).is_none()
+                        {
+                            return self.report(
+                                SemanticDiagnostic::TypeMismatch {
+                                    def: self.def,
+                                    expr: index,
+                                    expected,
+                                    actual: index_ty,
+                                },
+                                Ty::invalid(self.db),
+                            );
+                        }
 
                         match kind {
                             TyKind::Array { elem, .. } => match base_type.loc(self.db) {
@@ -638,7 +669,7 @@ impl<'db, 'store> Inferer<'db, 'store> {
             }
             Expr::New { ty } => {
                 let ty_expr_ty = self.infer_expr(ty);
-                self.check_new(expr, ty, ty_expr_ty)
+                self.check_new(expr, ty_expr_ty)
             }
             Expr::Call { callee, args } => match self.named_group(&args) {
                 Some(named_args) => self.infer_named_call_expr(expr, callee, &named_args),
@@ -655,10 +686,24 @@ impl<'db, 'store> Inferer<'db, 'store> {
                 }
                 Ty::void(self.db)
             }
+            // The attempt is a child expression — the arena order has already typed it.
+            Expr::Try { attempt, returns, clauses } => {
+                let attempt_ty = self.infer_expr(attempt);
+                self.check_try(attempt, attempt_ty, returns.as_deref(), &clauses);
+                Ty::void(self.db)
+            }
+            // A clause checks its own shape; the try checks what needs all clauses.
+            Expr::CatchClause { name, params } => {
+                self.check_catch_clause(expr, name.as_deref(), &params);
+                Ty::void(self.db)
+            }
             Expr::CallOptions { callee, options } => {
                 let callee_ty = self.infer_expr(callee);
                 self.check_call_options(expr, callee, callee_ty, &options)
             }
+            // A paren is its inner expression in place: the type flows up and it names
+            // nothing of its own. What an invalid type means is the consumer's to decide.
+            Expr::Paren { inner } => self.infer_expr(inner),
             Expr::Tuple(elems) => {
                 let mut components: Vec<Option<Ty>> = Vec::with_capacity(elems.len());
                 for (index, elem) in elems.iter().copied().enumerate() {
@@ -677,6 +722,11 @@ impl<'db, 'store> Inferer<'db, 'store> {
                             _ => components.push(Some(elem_ty)),
                         }
                     } else {
+                        // A hole is not a component, but it is a legal skip in a
+                        // destructuring target — the only place a tuple is written with one.
+                        if !matches!(self.context, UsageContext::Lvalue(_)) {
+                            self.fail(SemanticId::Expr(expr), "tuple component cannot be empty", ());
+                        }
                         components.push(None);
                     };
                 }
@@ -711,25 +761,25 @@ impl<'db, 'store> Inferer<'db, 'store> {
     // ── Call orchestration ───────────────────────────────────────────────
 
     fn infer_call_expr(&mut self, call: ExprId, callee: ExprId, args: &[ExprId]) -> Ty {
-        self.infer_in(callee, UsageContext::Callee);
-        if let Some(intrinsic) = self.intrinsic_callee(callee) {
+        let callee_ty = self.infer_in(callee, UsageContext::Callee);
+        if let Some(intrinsic) = self.intrinsic_callee(callee, callee_ty) {
             return self.infer_intrinsic_call_expr(call, intrinsic, args);
         }
         let Some(arg_types) = self.infer_args(args.iter().copied()) else {
             return Ty::invalid(self.db);
         };
-        self.check_positional_call(call, callee, args, &arg_types)
+        self.check_positional_call(call, callee, callee_ty, args, &arg_types)
     }
 
     fn infer_named_call_expr(&mut self, call: ExprId, callee: ExprId, args: &[NamedArg]) -> Ty {
-        self.infer_in(callee, UsageContext::Callee);
+        let callee_ty = self.infer_in(callee, UsageContext::Callee);
         if let Some(invalid) = self.check_duplicate_named(call, args) {
             return invalid;
         }
         let Some(arg_types) = self.infer_args(args.iter().map(|arg| arg.value)) else {
             return Ty::invalid(self.db);
         };
-        self.check_named_call(call, callee, args, &arg_types)
+        self.check_named_call(call, callee, callee_ty, args, &arg_types)
     }
 
     fn infer_args(&mut self, args: impl IntoIterator<Item = ExprId>) -> Option<Vec<Ty>> {

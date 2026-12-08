@@ -2,10 +2,10 @@ use super::*;
 use crate::hir::builtins::{BuiltinField, BuiltinFn};
 use crate::hir::resolution::Callable;
 
-/// An overload set is usable as a callee but is not a value — solc's "No
-/// matching declaration found after variable lookup".
+/// An overload set is usable as a callee. A bare statement has no consuming
+/// position, so — like a bare type or event name — it stays quiet.
 #[test]
-fn bare_overload_set_is_reported_but_a_call_is_not() {
+fn bare_overload_set_is_quiet_but_a_call_is_not() {
     let (db, file) = make_test_db(
         r#"
             contract C {
@@ -26,11 +26,7 @@ fn bare_overload_set_is_reported_but_a_call_is_not() {
 
     let bad = named_function_inference(&db, file, "bad");
     assert!(
-        bad.diagnostics.iter().any(|diagnostic| matches!(
-            diagnostic,
-            SemanticDiagnostic::InferenceFailure { message, .. }
-                if message.contains("no matching declaration")
-        )),
+        bad.diagnostics.is_empty(),
         "{:?}",
         bad.diagnostics.iter().map(SemanticDiagnostic::code).collect::<Vec<_>>(),
     );
@@ -196,6 +192,10 @@ fn callee_failures_do_not_cascade() {
         codes(&inference),
     );
 
+    let (db, file) = make_test_db("contract C { function f() external { (missing)(1); } }");
+    let inference = function_inference(&db, file);
+    assert_eq!(codes(&inference), vec![DiagnosticCode::UnresolvedName], "{:?}", codes(&inference));
+
     let (db, file) = make_test_db("contract C { function f() external { missingName; } }");
     let inference = function_inference(&db, file);
     assert!(
@@ -212,7 +212,7 @@ fn callee_failures_do_not_cascade() {
     }));
 }
 
-/// A bare `f` reference types as a function (a `TyKind::Function` value);
+/// A bare `f` reference types as a function (a `TyKind::Callable` value);
 /// `f()` types as the declared return. The distinction is what makes
 /// references assignable to pointers and calls assignable to their result.
 #[test]
@@ -222,7 +222,7 @@ fn a_reference_types_as_the_function_a_call_as_the_return() {
     let inference = last_function_inference(&db, file);
     assert!(
         expr_results(&inference).any(|(_, ty, resolution)| {
-            matches!(resolution, Some(Resolution::Callable(_))) && matches!(ty.kind(&db), TyKind::Function { .. })
+            matches!(resolution, Some(Resolution::Callable(_))) && matches!(ty.kind(&db), TyKind::Callable { .. })
         }),
         "a bare reference should keep a function-pointer type"
     );
@@ -274,17 +274,8 @@ fn ambiguous_overload_keeps_callable_candidates() {
             .iter()
             .any(|diagnostic| { matches!(diagnostic, SemanticDiagnostic::AmbiguousOverload { .. }) })
     );
-    // The call reports its own ambiguity; it must not also collect the
-    // bare-overload-set failure from the `Rvalue` check.
-    assert!(
-        !inference.diagnostics.iter().any(|diagnostic| matches!(
-            diagnostic,
-            SemanticDiagnostic::InferenceFailure { message, .. }
-                if message.contains("no matching declaration")
-        )),
-        "{:?}",
-        codes(&inference),
-    );
+    // The call reports its own ambiguity once, with no cascade from the callee.
+    assert_eq!(inference.diagnostics.len(), 1, "{:?}", codes(&inference));
     assert!(
         expr_results(&inference)
             .any(|(_, _, resolution)| { matches!(resolution, Some(Resolution::Callables(callables)) if callables.len() == 2) })
@@ -1010,6 +1001,55 @@ fn abi_decode_checks_both_arguments() {
         let function = if source.contains("bad") { "bad" } else { "f" };
         let inference = named_function_inference(&db, file, function);
         assert!(inference.diagnostics.iter().any(expected), "{source}: {:?}", codes(&inference));
+    }
+}
+
+/// `abi.decode`'s second argument is a *tuple expression* — solc has no paren node, so
+/// `(uint256)` and `((uint256))` are the same one-component tuple. A bare type name is not
+/// a tuple (solc 6444), and a tuple where a component belongs is not a type name (solc 1039).
+#[test]
+fn abi_decode_reads_its_type_list_syntactically() {
+    for type_list in ["(uint256)", "((uint256))", "(uint256[])", "(uint256, address)", "()"] {
+        let source = format!("contract C {{ function f(bytes memory data) external {{ abi.decode(data, {type_list}); }} }}");
+        let (db, file) = make_test_db(&source);
+        let inference = named_function_inference(&db, file, "f");
+        assert!(inference.diagnostics.is_empty(), "{type_list}: {:?}", codes(&inference));
+    }
+
+    let rejects: Rejects = &[
+        (
+            "contract C { function f(bytes memory data) external { abi.decode(data, uint256); } }",
+            |d| {
+                matches!(
+                    d,
+                    SemanticDiagnostic::InferenceFailure { message, .. }
+                        if message.contains("has to be a tuple of types")
+                )
+            },
+        ),
+        (
+            "contract C { function f(bytes memory data) external { abi.decode(data, ((uint256, address))); } }",
+            |d| {
+                matches!(
+                    d,
+                    SemanticDiagnostic::InferenceFailure { message, .. }
+                        if message.contains("type name")
+                )
+            },
+        ),
+    ];
+    for (source, expected) in rejects {
+        let (db, file) = make_test_db(source);
+        let inference = named_function_inference(&db, file, "f");
+        assert!(inference.diagnostics.iter().any(expected), "{source}: {:?}", codes(&inference));
+    }
+
+    // A hole inside the paren is reported once, as the hole.
+    for type_list in ["((uint256,))", "((uint256,), uint256)"] {
+        let source = format!("contract C {{ function f(bytes memory data) external {{ abi.decode(data, {type_list}); }} }}");
+        let (db, file) = make_test_db(&source);
+        let inference = named_function_inference(&db, file, "f");
+        assert_eq!(failure_messages(&inference), ["tuple component cannot be empty"], "{type_list}");
     }
 }
 
@@ -1890,7 +1930,7 @@ fn construction_yields_the_contract_and_checks_the_constructor() {
             matches!(ty.kind(&db), TyKind::TypeDef(TypeDefId::Contract(_)))
                 && matches!(
                     resolution,
-                    Some(Resolution::Callable(callable)) if callable.origin().is_constructor()
+                    Some(Resolution::Callable(callable)) if callable.callee().is_constructor()
                 )
         }),
         "the call should yield the contract and record its constructor",
@@ -1997,7 +2037,7 @@ fn bare_new_denotes_a_special_function() {
         expr_results(&inference).any(|(_, ty, resolution)| {
             matches!(
                 ty.kind(&db),
-                TyKind::Function {
+                TyKind::Callable {
                     callee: Callee::Constructor(_),
                     ..
                 }
@@ -2106,7 +2146,7 @@ fn array_allocation_accepts_the_shapes_solc_does() {
             matches!(
                 resolution,
                 Some(Resolution::Callable(callable))
-                    if matches!(callable.origin(), CallableOrigin::Allocation(_))
+                    if matches!(callable.callee(), Callee::Allocation(_))
             ) && matches!(
                 ty.kind(&db),
                 TyKind::Ref(inner, _)
@@ -2175,7 +2215,7 @@ fn bare_new_array_is_a_special_function() {
         expr_results(&inference).any(|(_, ty, resolution)| {
             matches!(
                 ty.kind(&db),
-                TyKind::Function {
+                TyKind::Callable {
                     callee: Callee::Allocation(_),
                     ..
                 }
@@ -2234,7 +2274,7 @@ fn new_accepts_a_qualified_type() {
 }
 
 /// Base constructor arguments in both positions — `contract D is Base(args)`
-/// and `constructor() Base(args)` — resolve to `CallableOrigin::Constructor`
+/// and `constructor() Base(args)` — resolve to `Callee::Constructor`
 /// and check arity and argument conversions against the base's constructor.
 #[test]
 fn base_constructor_initializations_are_checked_in_both_positions() {
@@ -2281,7 +2321,7 @@ fn base_constructor_initializations_are_checked_in_both_positions() {
     assert!(expr_results(&ok_header).any(|(_, _, res)| {
         matches!(
             res,
-            Some(Resolution::Callable(c)) if c.origin().is_constructor()
+            Some(Resolution::Callable(c)) if c.callee().is_constructor()
         )
     }));
 
@@ -2293,7 +2333,7 @@ fn base_constructor_initializations_are_checked_in_both_positions() {
     assert!(expr_results(&ok_ctor).any(|(_, _, res)| {
         matches!(
             res,
-            Some(Resolution::Callable(c)) if c.origin().is_constructor()
+            Some(Resolution::Callable(c)) if c.callee().is_constructor()
         )
     }));
 
@@ -2423,6 +2463,111 @@ fn a_chained_call_uses_the_returned_function_type() {
     let diagnostics = collect_diagnostics(&db, file);
     assert!(
         diagnostics.iter().any(|diagnostic| diagnostic.message.contains("type mismatch")),
+        "{diagnostics:?}"
+    );
+}
+
+/// A parenthesized callee is checked from its **type**, so every valid form works
+/// without the paren carrying a resolution: a function value, an intrinsic reached
+/// as a member, and a type name (a cast). All four compile under solc 0.8.33.
+#[test]
+fn a_parenthesized_callee_is_checked_from_its_type() {
+    let (db, file) = make_test_db(
+        r#"
+            interface IERC20 { function totalSupply() external view returns (uint256); }
+            contract C {
+                function m(uint256 x) internal pure returns (uint256) { return x; }
+                function decoded(bytes calldata d) external pure returns (uint256) { return (abi.decode)(d, (uint256)); }
+                function casted(address a) external pure returns (IERC20) { return (IERC20)(a); }
+                function narrowed() external pure returns (uint256) { return (uint8)(255); }
+                function called() external pure returns (uint256) { return (m)(1); }
+            }
+            "#,
+    );
+    let diagnostics = collect_diagnostics(&db, file);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+/// An overload set is not a value even in parens: `x = (f)` is an ordinary conversion
+/// failure, while the call `(f)(1)` has no candidate set to select from. Each is reported
+/// once, and the paren adds nothing of its own.
+#[test]
+fn an_overload_set_inside_parens_is_rejected_by_its_use() {
+    let (db, file) = make_test_db(
+        r#"contract C {
+            function f(uint256 x) internal pure returns (uint256) { return x; }
+            function f(bool b) internal pure returns (uint256) { return b ? 1 : 0; }
+            function g() public pure { uint256 y = (f); }
+        }"#,
+    );
+    let inference = named_function_inference(&db, file, "g");
+    assert_eq!(
+        inference.diagnostics.len(),
+        1,
+        "{:?}",
+        inference.diagnostics.iter().map(SemanticDiagnostic::code).collect::<Vec<_>>()
+    );
+    assert!(
+        inference.diagnostics.iter().any(|diagnostic| matches!(
+            diagnostic,
+            SemanticDiagnostic::TypeMismatch { actual, .. } if matches!(actual.kind(&db), TyKind::Overload)
+        )),
+        "the value conversion rejects the set"
+    );
+
+    let (db, file) = make_test_db(
+        r#"contract C {
+            function f(uint256 x) internal pure returns (uint256) { return x; }
+            function f(bool b) internal pure returns (uint256) { return b ? 1 : 0; }
+            function g() public pure { (f)(1); }
+        }"#,
+    );
+    let inference = named_function_inference(&db, file, "g");
+    assert_eq!(
+        inference.diagnostics.len(),
+        1,
+        "{:?}",
+        inference.diagnostics.iter().map(SemanticDiagnostic::code).collect::<Vec<_>>()
+    );
+    assert!(
+        inference.diagnostics.iter().any(|diagnostic| matches!(
+            diagnostic,
+            SemanticDiagnostic::InferenceFailure { message, .. } if message.contains("no matching declaration found")
+        )),
+        "the call has no callee to select from"
+    );
+}
+
+/// Call options pass through a paren untouched — the paren is a callee position like
+/// any other, so solc accepts `(d.g{value: 1})(1)` and `(this.f{value: 1})(1)`. What it
+/// rejects is an option host that is not an external call, parens or not (solc 2193).
+#[test]
+fn call_options_reach_an_external_callee_through_a_paren() {
+    let (db, file) = make_test_db(
+        r#"
+            contract D { function g(uint256 x) external payable returns (uint256) { return x; } }
+            contract C {
+                function f(uint256 x) public payable returns (uint256) { return x; }
+                function on_member(D d) external payable returns (uint256) { return (d.g{value: 1})(1); }
+                function on_this() external payable returns (uint256) { return (this.f{value: 1})(1); }
+            }
+            "#,
+    );
+    let diagnostics = collect_diagnostics(&db, file);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    let (db, file) = make_test_db(
+        r#"
+            contract C {
+                function f(uint256 x) public payable returns (uint256) { return x; }
+                function internal_host() external payable returns (uint256) { return (f{value: 1})(1); }
+            }
+            "#,
+    );
+    let diagnostics = collect_diagnostics(&db, file);
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert!(
+        diagnostics[0].message.contains("can only be set on external function calls"),
         "{diagnostics:?}"
     );
 }

@@ -338,40 +338,33 @@ fn key_items(keys: Vec<Key>, existing: &FxHashSet<Name>, kind: CompletionItemKin
 /// What the callee denotes, read from the inference table.
 ///
 /// The call itself has no resolution while its argument list is incomplete, so
-/// this reads the *callee's* resolution — the call is only its remapped range.
-/// `None` when the callee has no recorded resolution: an unresolved name, or a
-/// value of function type, whose parameter names are not knowable.
+/// this reads the *callee* — the call is only its remapped range. Its type names
+/// the callee; an overload set is the one thing whose candidates live only in the
+/// resolution.
 fn infer_callee(db: &Db, container: DefId, callee_node: &AstNode) -> Option<CalleeKind> {
     let range = NodeRange::from(&callee_node.node());
     let id = callee_at(db, container, range)?;
     let inference = db.inference(container);
-    if let Some(resolution) = inference.expr_resolution(id) {
-        match resolution {
-            Resolution::Callable(callable) => {
-                return Some(CalleeKind::Callables(vec![*callable]));
+    match inference.expr_ty(id).kind(db) {
+        TyKind::Callable { callee, kind } => return Some(CalleeKind::Callables(vec![Callable::new(callee, kind)])),
+        TyKind::Type(ty) => match ty.peel_loc(db).kind(db) {
+            TyKind::TypeDef(TypeDefId::Struct(id)) => return Some(CalleeKind::Struct(id)),
+            TyKind::TypeDef(TypeDefId::Contract(id))
+                if matches!(
+                    callee_node.node().kind_id().into(),
+                    NodeKind::MODIFIER_INVOCATION | NodeKind::INHERITANCE_SPECIFIER
+                ) =>
+            {
+                return Some(CalleeKind::Callables(vec![Callable::new_constructor(id)]));
             }
-            Resolution::Callables(callables) => {
-                return Some(CalleeKind::Callables(callables.to_vec()));
-            }
-            Resolution::Type(ty) => match ty.peel_loc(db).kind(db) {
-                TyKind::TypeDef(TypeDefId::Struct(id)) => return Some(CalleeKind::Struct(id)),
-                TyKind::TypeDef(TypeDefId::Contract(id))
-                    if matches!(
-                        callee_node.node().kind_id().into(),
-                        NodeKind::MODIFIER_INVOCATION | NodeKind::INHERITANCE_SPECIFIER
-                    ) =>
-                {
-                    return Some(CalleeKind::Callables(vec![Callable::new_constructor(id)]));
-                }
-                _ => {}
-            },
             _ => {}
-        }
+        },
+        // An external pointer is an option host — `Fn::options` answers exactly that.
+        TyKind::FnPtr(sig) if sig.options().is_some() => return Some(CalleeKind::ExternalFnPtr),
+        _ => {}
     }
-    // An external pointer is an option host — `Fn::options` answers exactly that.
-    matches!(
-        inference.expr_ty(id).kind(db),
-        TyKind::FnPtr(sig) if sig.options().is_some()
-    )
-    .then_some(CalleeKind::ExternalFnPtr)
+    match inference.expr_resolution(id) {
+        Some(Resolution::Callables(callables)) => Some(CalleeKind::Callables(callables.to_vec())),
+        _ => None,
+    }
 }

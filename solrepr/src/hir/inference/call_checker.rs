@@ -7,10 +7,10 @@ use crate::hir::builtins::{BuiltinField, BuiltinFn, ParamSchema};
 use crate::hir::diagnostics::SemanticDiagnostic;
 use crate::hir::exprs::{Expr, ExprId, Name, NamedArg, NamedValues};
 use crate::hir::item_data::SemanticId;
-use crate::hir::resolution::{Callable, CallableOrigin, Field, Local, Resolution};
+use crate::hir::resolution::{Callable, Field, Local, Resolution};
 use crate::hir::syntax_store::SyntaxStore;
 use crate::hir::types::{CallKind, Callee, Fn, Location, Mutability, Primitive, Ty, TyKind, Type, ViaTypeKind, Visibility};
-use crate::ir::def_map::{CallableDefId, DefId, TypeDefId};
+use crate::ir::def_map::{DefId, TypeDefId};
 use crate::salsa::HirDb;
 
 use super::Inferer;
@@ -81,7 +81,7 @@ impl<'db, 'store> Inferer<'db, 'store> {
     /// exception: it takes a fixed `bytesN` where `bytes(bytes32(0))` is rejected.
     fn argument_cost(&self, callable: &Callable, actual: Ty, expected: Ty) -> Option<u8> {
         actual.implicitly_converts_to(expected, self.db).or_else(|| {
-            (matches!(callable.origin(), CallableOrigin::Builtin(BuiltinFn::BytesConcat))
+            (matches!(callable.callee(), Callee::Builtin(BuiltinFn::BytesConcat))
                 && matches!(expected.peel_loc(self.db).kind(self.db), TyKind::Primitive(Primitive::Bytes))
                 && matches!(actual.peel_loc(self.db).kind(self.db), TyKind::Primitive(Primitive::FixedBytes(_))))
             .then_some(1)
@@ -229,9 +229,9 @@ impl<'db, 'store> Inferer<'db, 'store> {
 
     /// Entry point for `Expr::New`: contract creation and dynamic array/bytes
     /// allocation.
-    pub(super) fn check_new(&mut self, expr: ExprId, ty: ExprId, ty_expr_ty: Ty) -> Ty {
+    pub(super) fn check_new(&mut self, expr: ExprId, ty_expr_ty: Ty) -> Ty {
         return_invalid!(ty_expr_ty, self.db);
-        let Some(Resolution::Type(name)) = self.tables.expr_resolution(ty).cloned() else {
+        let TyKind::Type(name) = ty_expr_ty.kind(self.db) else {
             return self.fail(SemanticId::Expr(expr), "`new` requires a type name", Ty::invalid(self.db));
         };
         let name = name.peel_loc(self.db);
@@ -271,17 +271,22 @@ impl<'db, 'store> Inferer<'db, 'store> {
     /// forwards the callee's type and resolution
     /// The options expression types as the callee itself
     pub(super) fn check_call_options(&mut self, expr: ExprId, callee: ExprId, callee_ty: Ty, options: &NamedValues) -> Ty {
-        // Carry the callee's identity to the enclosing call expr
-        let resolution = self.tables.expr_resolution(callee).cloned();
-        if let Some(resolution) = &resolution {
-            self.tables.set_expr_resolution(expr, resolution.clone());
-        }
-
+        // Options are set on a call, so a callee position is the only one that admits them.
         if !self.in_callee() {
             return self.fail(SemanticId::Expr(expr), "options can only be set on a function call", callee_ty);
         }
 
-        if callee_ty.is_invalid(self.db) && !matches!(resolution, Some(Resolution::Callables(_))) {
+        // An overload set's candidates live in the resolution, and `over{value: 1}(x)`
+        // still needs them at the enclosing call.
+        let overloads = match self.tables.expr_resolution(callee).cloned() {
+            Some(Resolution::Callables(callables)) => Some(callables),
+            _ => None,
+        };
+        if let Some(callables) = &overloads {
+            self.tables.set_expr_resolution(expr, Resolution::Callables(callables.clone()));
+        }
+
+        if callee_ty.is_invalid(self.db) {
             return callee_ty;
         }
         // `{…}{…}` reject multiple options
@@ -292,11 +297,12 @@ impl<'db, 'store> Inferer<'db, 'store> {
                 callee_ty,
             );
         }
+        let callable = self.callable_from_callee(callee_ty);
         // The options the host admits — `None` when it is no option host at all
-        let callee_options = match &resolution {
-            Some(Resolution::Callable(c)) => c.options(),
-            Some(Resolution::Callables(cs)) => cs.iter().find_map(|c| c.options()),
-            _ => match callee_ty.kind(self.db) {
+        let callee_options = match (&callable, &overloads) {
+            (Some(callable), _) => callable.options(),
+            (None, Some(callables)) => callables.iter().find_map(|c| c.options()),
+            (None, None) => match callee_ty.kind(self.db) {
                 TyKind::FnPtr(sig) => sig.options(),
                 _ => None,
             },
@@ -309,13 +315,13 @@ impl<'db, 'store> Inferer<'db, 'store> {
             );
         };
 
-        let host = match &resolution {
-            Some(Resolution::Callable(c)) => match c.builtin() {
+        let host = match &callable {
+            Some(callable) => match callable.builtin() {
                 Some(b) => b.name(),
-                None if c.origin().is_constructor() => "new",
+                None if callable.callee().is_constructor() => "new",
                 None => "function",
             },
-            _ => "function",
+            None => "function",
         };
 
         for arg in options.iter() {
@@ -372,29 +378,36 @@ impl<'db, 'store> Inferer<'db, 'store> {
         }
     }
 
-    /// If `callee` resolves to an intrinsic (`require`, `abi.decode`,
-    /// `abi.encodeCall`), returns that `Callable` so `Inferer` can infer the
-    /// intrinsic's arguments contextually instead of eagerly.
-    pub(super) fn intrinsic_callee(&self, callee: ExprId) -> Option<Callable> {
-        match self.tables.expr_resolution(callee) {
-            Some(Resolution::Callable(callable)) if callable.is_intrinsic() => Some(*callable),
-            Some(Resolution::Callables(callables)) if callables.iter().all(Callable::is_intrinsic) => callables.first().cloned(),
+    /// If the callee's type is an intrinsic (`require`, `abi.decode`, `abi.encodeCall`),
+    /// returns that `Callable` so `Inferer` can infer the intrinsic's arguments
+    /// contextually instead of eagerly.
+    pub(super) fn intrinsic_callee(&self, callee: ExprId, callee_ty: Ty) -> Option<Callable> {
+        match self.callable_from_callee(callee_ty) {
+            Some(callable) => callable.is_intrinsic().then_some(callable),
+            // `TyKind::Overload` names the set but not its members.
+            None => match self.tables.expr_resolution(callee) {
+                Some(Resolution::Callables(callables)) if callables.iter().all(Callable::is_intrinsic) => callables.first().cloned(),
+                _ => None,
+            },
+        }
+    }
+
+    /// The callable a callee's type names — the exact inverse of [`Self::callable_type`].
+    pub(super) fn callable_from_callee(&self, callee_ty: Ty) -> Option<Callable> {
+        match callee_ty.kind(self.db) {
+            TyKind::Callable { callee, kind } => Some(Callable::new(callee, kind)),
             _ => None,
         }
     }
 
-    pub(super) fn check_positional_call(&mut self, expr: ExprId, callee: ExprId, args: &[ExprId], arg_types: &[Ty]) -> Ty {
-        let callee_ty = self.tables.expr_ty(callee);
-        // A call's resolution names the callable, but as a callee its value is the result:
-        // `cast(_impl)(payload)` calls the returned pointer; `CallOptions` denotes the callee.
-        let resolution = match &self.input.store.exprs[callee] {
-            Expr::Call { .. } => None,
-            _ => self.tables.expr_resolution(callee).cloned(),
-        };
-        match resolution {
-            Some(Resolution::Callable(callable)) => self.resolve_callable(expr, callable, args, arg_types),
-            Some(Resolution::Callables(callables)) => self.resolve_callables(expr, &callables, arg_types),
-            Some(Resolution::Type(ty)) => {
+    pub(super) fn check_positional_call(&mut self, expr: ExprId, callee: ExprId, callee_ty: Ty, args: &[ExprId], arg_types: &[Ty]) -> Ty {
+        // The callee's *type* is what a call reads: a call's value is its result, so
+        // `cast(_impl)(payload)` calls the returned pointer, and a paren names nothing.
+        if let Some(callable) = self.callable_from_callee(callee_ty) {
+            return self.resolve_callable(expr, callable, args, arg_types);
+        }
+        match callee_ty.kind(self.db) {
+            TyKind::Type(ty) => {
                 // Match on the canonical kind, but convert against the located
                 // type: a cast's result keeps the argument's location, so the
                 // target's default location is what the conversion sees.
@@ -446,16 +459,24 @@ impl<'db, 'store> Inferer<'db, 'store> {
                     ),
                 }
             }
-            // Other non-valid callee resolutions can still be callable if
-            // they're typed as function pointers (e.g. locals, fields).
-            _ => match callee_ty.kind(self.db) {
-                TyKind::FnPtr(fnty) => {
-                    let outcome = self.select_ptr(&fnty, args, arg_types);
-                    self.apply_call_outcome(expr, outcome)
-                }
-                TyKind::Invalid => Ty::invalid(self.db),
-                _ => self.fail(SemanticId::Expr(expr), "expression is not callable", Ty::invalid(self.db)),
+            // A function pointer value — a local, a field, a call's result.
+            TyKind::FnPtr(fnty) => {
+                let outcome = self.select_ptr(&fnty, args, arg_types);
+                self.apply_call_outcome(expr, outcome)
+            }
+            // A bare overload set's candidates live in the resolution; through a paren
+            // the set has none, so `(f)(1)` is 2144.
+            TyKind::Overload => match self.tables.expr_resolution(callee).cloned() {
+                Some(Resolution::Callables(callables)) => self.resolve_callables(expr, &callables, arg_types),
+                _ => self.fail(
+                    SemanticId::Expr(expr),
+                    "no matching declaration found after variable lookup",
+                    Ty::invalid(self.db),
+                ),
             },
+            // An invalid type is one an earlier check already reported.
+            TyKind::Invalid => Ty::invalid(self.db),
+            _ => self.fail(SemanticId::Expr(expr), "expression is not callable", Ty::invalid(self.db)),
         }
     }
 
@@ -473,7 +494,7 @@ impl<'db, 'store> Inferer<'db, 'store> {
     }
 
     /// A call written with named arguments — `f({a: 1, b: 2})`.
-    pub(super) fn check_named_call(&mut self, call: ExprId, callee: ExprId, named: &[NamedArg], arg_types: &[Ty]) -> Ty {
+    pub(super) fn check_named_call(&mut self, call: ExprId, callee: ExprId, callee_ty: Ty, named: &[NamedArg], arg_types: &[Ty]) -> Ty {
         // A modifier invocation and a base constructor take positional arguments only.
         if self.in_modifier() {
             return self.fail(
@@ -488,15 +509,14 @@ impl<'db, 'store> Inferer<'db, 'store> {
             values.push(arg.value);
         }
 
-        match self.tables.expr_resolution(callee).cloned() {
-            Some(Resolution::Type(ty)) => {
+        if let Some(callable) = self.callable_from_callee(callee_ty) {
+            return self.resolve_named_call(call, &callable, named, arg_types);
+        }
+        match callee_ty.kind(self.db) {
+            TyKind::Type(ty) => {
                 self.tables.set_expr_resolution(call, Resolution::Type(ty));
                 match ty.peel_loc(self.db).kind(self.db) {
                     TyKind::Invalid => self.unknown_named_argument(call, named),
-                    TyKind::TypeDef(TypeDefId::Contract(id)) if self.in_modifier() => {
-                        let callable = Callable::new_constructor(id);
-                        self.resolve_named_call(call, &callable, named, arg_types)
-                    }
                     TyKind::TypeDef(TypeDefId::Struct(id)) => self.check_struct_construction(call, id, &values, arg_types, Some(named)),
                     // A cast has no parameters to name.
                     _ => self.fail(
@@ -506,8 +526,17 @@ impl<'db, 'store> Inferer<'db, 'store> {
                     ),
                 }
             }
-            Some(Resolution::Callable(callable)) => self.resolve_named_call(call, &callable, named, arg_types),
-            Some(Resolution::Callables(callables)) => self.resolve_named_callables(call, &callables, named, arg_types),
+            // An overload set reached through a paren cannot be selected from.
+            TyKind::Overload => match self.tables.expr_resolution(callee).cloned() {
+                Some(Resolution::Callables(callables)) => self.resolve_named_callables(call, &callables, named, arg_types),
+                _ => self.fail(
+                    SemanticId::Expr(call),
+                    "no matching declaration found after variable lookup",
+                    Ty::invalid(self.db),
+                ),
+            },
+            // An invalid type is one an earlier check already reported.
+            TyKind::Invalid => Ty::invalid(self.db),
             _ => self.unknown_named_argument(call, named),
         }
     }
@@ -707,18 +736,18 @@ impl<'db, 'store> Inferer<'db, 'store> {
     /// The state effect invoking `callable` requires, or `None` when it
     /// constrains nothing (events, errors).
     fn callable_mutability(&self, callable: &Callable) -> Option<Mutability> {
-        match callable.origin() {
-            CallableOrigin::Def(CallableDefId::Function(id)) => Some(self.db.function_data(*id).mutability),
-            CallableOrigin::Def(CallableDefId::Getter(id)) => self.db.getter_signature(*id).map(|sig| sig.mutability),
+        match callable.callee() {
+            Callee::Function(id) => Some(self.db.function_data(id).mutability),
+            Callee::Getter(id) => self.db.getter_signature(id).map(|sig| sig.mutability),
             // A creation is a state-modifying operation; an allocation is not.
-            CallableOrigin::Def(CallableDefId::Constructor(_)) => Some(Mutability::NonPayable),
-            CallableOrigin::Allocation(_) => Some(Mutability::Pure),
-            CallableOrigin::Builtin(id) => Some(id.mutability()),
-            CallableOrigin::Def(CallableDefId::Event(_) | CallableDefId::Error(_)) => None,
+            Callee::Constructor(_) => Some(Mutability::NonPayable),
+            Callee::Allocation(_) => Some(Mutability::Pure),
+            Callee::Builtin(id) => Some(id.mutability()),
+            Callee::Event(_) | Callee::Error(_) => None,
             // A modifier declares no mutability of its own, so the effect its
             // body needs is what the function it wraps has to allow.
-            CallableOrigin::Def(CallableDefId::Modifier(id)) => {
-                let def = DefId::Modifier(*id);
+            Callee::Modifier(id) => {
+                let def = DefId::Modifier(id);
                 (!self.is_current(def)).then(|| self.db.inference(def).effect)
             }
         }
@@ -739,19 +768,18 @@ impl<'db, 'store> Inferer<'db, 'store> {
     /// payability. `None` for kinds `value` cannot reach; the externality check
     /// owns their diagnostics.
     fn accepts_value(&self, callable: &Callable) -> Option<bool> {
-        let mutability = match callable.origin() {
-            CallableOrigin::Def(CallableDefId::Function(id)) => Some(self.db.function_data(*id).mutability),
-            CallableOrigin::Def(CallableDefId::Getter(id)) => self.db.getter_signature(*id).map(|sig| sig.mutability),
-            CallableOrigin::Def(CallableDefId::Constructor(id)) => Some(
+        let mutability = match callable.callee() {
+            Callee::Function(id) => Some(self.db.function_data(id).mutability),
+            Callee::Getter(id) => self.db.getter_signature(id).map(|sig| sig.mutability),
+            Callee::Constructor(id) => Some(
                 self.db
-                    .contract_data(*id)
+                    .contract_data(id)
                     .constructor
                     .map(|ctor| self.db.function_data(ctor).mutability)
                     .unwrap_or(Mutability::NonPayable),
             ),
-            CallableOrigin::Builtin(builtin) => Some(builtin.mutability()),
-            CallableOrigin::Allocation(_)
-            | CallableOrigin::Def(CallableDefId::Error(_) | CallableDefId::Event(_) | CallableDefId::Modifier(_)) => None,
+            Callee::Builtin(builtin) => Some(builtin.mutability()),
+            Callee::Allocation(_) | Callee::Error(_) | Callee::Event(_) | Callee::Modifier(_) => None,
         };
         mutability.map(|mutability| mutability == Mutability::Payable)
     }
@@ -759,7 +787,7 @@ impl<'db, 'store> Inferer<'db, 'store> {
     fn finish_call(&mut self, call: ExprId, callable: &Callable) -> Ty {
         self.tables
             .set_expr_resolution(call, Resolution::Callable(Callable::clone(callable)));
-        if callable.origin().is_error() && !self.in_revert() {
+        if callable.callee().is_error() && !self.in_revert() {
             return self.fail(
                 SemanticId::Expr(call),
                 "errors can only be used with revert statements or require functions",
@@ -773,7 +801,7 @@ impl<'db, 'store> Inferer<'db, 'store> {
         // overload set the picked member must be external (or a `new` creation),
         // and `value` attaches only to a payable target.
         if let Some((options_expr, options)) = self.call_options(call) {
-            let external = callable.is_external() || callable.origin().is_constructor();
+            let external = callable.is_external() || callable.callee().is_constructor();
             if matches!(self.tables.expr_resolution(options_expr), Some(Resolution::Callables(_))) && !external {
                 return self.fail(
                     SemanticId::Expr(options_expr),
@@ -868,7 +896,7 @@ impl<'db, 'store> Inferer<'db, 'store> {
                     return invalid;
                 }
                 let target_ty = return_invalid!(self.check_rvalue(args[0]), self.db);
-                let Some(params) = self.encode_call_target_params(call, args[0], target_ty) else {
+                let Some(params) = self.encode_call_target_params(call, target_ty) else {
                     return Ty::invalid(self.db);
                 };
                 return_invalid!(self.check_rvalue(args[1]), self.db);
@@ -1064,67 +1092,80 @@ impl<'db, 'store> Inferer<'db, 'store> {
                         return self.fail(SemanticId::Expr(args[1]), "tuple component cannot be empty", Ty::invalid(self.db));
                     };
                     let TyKind::Type(name) = self.tables.expr_ty(*elem).kind(self.db) else {
+                        // A hole inside a nested component is its own diagnostic.
+                        if self.tuple_has_hole(self.tables.expr_ty(*elem)) {
+                            return Ty::invalid(self.db);
+                        }
                         return self.fail(SemanticId::Expr(args[1]), "argument has to be a type name", Ty::invalid(self.db));
                     };
                     names.push(name);
                 }
                 names
             }
-            _ => match self.tables.expr_ty(args[1]).kind(self.db) {
+            Expr::Paren { .. } => match self.tables.expr_ty(args[1]).kind(self.db) {
                 TyKind::Type(name) => vec![name],
-                _ => {
-                    return self.fail(
-                        SemanticId::Expr(args[1]),
-                        "the second argument to `abi.decode` has to be a tuple of types",
-                        Ty::invalid(self.db),
-                    );
-                }
+                _ if self.tuple_has_hole(self.tables.expr_ty(args[1])) => return Ty::invalid(self.db),
+                _ => return self.fail(SemanticId::Expr(args[1]), "argument has to be a type name", Ty::invalid(self.db)),
             },
+            // A bare type name is not a tuple expression.
+            _ => {
+                return self.fail(
+                    SemanticId::Expr(args[1]),
+                    "the second argument to `abi.decode` has to be a tuple of types",
+                    Ty::invalid(self.db),
+                );
+            }
         };
         // A single type is its own result; an empty list has none.
         Ty::from_types(self.db, &names)
     }
 
-    /// `abi.encodeCall(f, (args…))` — the first argument must denote a function
-    /// and the second a tuple whose components convert to that function's
-    /// parameters.
-    pub(super) fn encode_call_target_params(&mut self, call: ExprId, target_expr: ExprId, target_ty: Ty) -> Option<Box<[Type]>> {
-        match self.tables.expr_resolution(target_expr).cloned() {
-            Some(Resolution::Callable(target)) => {
-                // solc: "Cannot use library functions for abi.encodeCall."
-                if matches!(target.kind(), CallKind::ViaType(ViaTypeKind::Library)) {
-                    return self.fail(SemanticId::Expr(call), "Cannot use library functions for abi.encodeCall.", None);
-                }
-                let sig = self.callable_sig(&target, call)?;
-                // "Expected regular external function type, or external view on public function": another
-                // contract's type name yields an external type; the own-contract, base and `super` forms do not.
-                let external = target.is_external()
-                    || sig.visibility == Visibility::External
-                    || matches!(target.kind(), CallKind::ViaType(ViaTypeKind::NonLibrary));
-                if !external {
-                    return self.fail(
-                        SemanticId::Expr(call),
-                        "Expected regular external function type, or external view on public function.",
-                        None,
-                    );
-                }
-                // `encodeCall` is itself an ABI boundary: the arguments are
-                // encoded exactly as an external call's would be.
-                Some(sig.external_abi(self.db).params)
+    /// Whether `ty` is a tuple with an empty slot. The hole has already been
+    /// reported, so a type list that meets one adds no second diagnostic.
+    fn tuple_has_hole(&self, ty: Ty) -> bool {
+        matches!(ty.kind(self.db), TyKind::Tuple(tuple) if tuple.elements.iter().any(Option::is_none))
+    }
+
+    /// `abi.encodeCall(f, (args…))` — the first argument's type must name a function
+    /// and the second a tuple whose components convert to that function's parameters.
+    pub(super) fn encode_call_target_params(&mut self, call: ExprId, target_ty: Ty) -> Option<Box<[Type]>> {
+        // The type names the function, so a paren, `this.f`, and a call's result
+        // (`abi.encodeCall(getFn(), …)`) all reach it the same way.
+        if let TyKind::Callable { callee, kind } = target_ty.kind(self.db) {
+            let target = Callable::new(callee, kind);
+            // solc: "Cannot use library functions for abi.encodeCall."
+            if matches!(target.kind(), CallKind::ViaType(ViaTypeKind::Library)) {
+                return self.fail(SemanticId::Expr(call), "Cannot use library functions for abi.encodeCall.", None);
             }
-            _ => match target_ty.kind(self.db) {
-                TyKind::FnPtr(sig) if sig.visibility == Visibility::External => Some(sig.external_abi(self.db).params),
-                TyKind::FnPtr(_) => self.fail(
+            let sig = self.callable_sig(&target, call)?;
+            // "Expected regular external function type, or external view on public function": another
+            // contract's type name yields an external type; the own-contract, base and `super` forms do not.
+            let external = target.is_external()
+                || sig.visibility == Visibility::External
+                || matches!(target.kind(), CallKind::ViaType(ViaTypeKind::NonLibrary));
+            if !external {
+                return self.fail(
                     SemanticId::Expr(call),
                     "Expected regular external function type, or external view on public function.",
                     None,
-                ),
-                _ => self.fail(
-                    SemanticId::Expr(call),
-                    "The first argument of abi.encodeCall must be a function pointer.",
-                    None,
-                ),
-            },
+                );
+            }
+            // `encodeCall` is itself an ABI boundary: the arguments are
+            // encoded exactly as an external call's would be.
+            return Some(sig.external_abi(self.db).params);
+        }
+        match target_ty.kind(self.db) {
+            TyKind::FnPtr(sig) if sig.visibility == Visibility::External => Some(sig.external_abi(self.db).params),
+            TyKind::FnPtr(_) => self.fail(
+                SemanticId::Expr(call),
+                "Expected regular external function type, or external view on public function.",
+                None,
+            ),
+            _ => self.fail(
+                SemanticId::Expr(call),
+                "The first argument of abi.encodeCall must be a function pointer.",
+                None,
+            ),
         }
     }
 
@@ -1169,28 +1210,28 @@ impl<'db, 'store> Inferer<'db, 'store> {
 
     // ── Signatures & callable types ──────────────────────────────────────
 
-    fn try_callable_sig(&self, callable: &Callable) -> Result<Fn<Type>, &'static str> {
-        match callable.origin() {
-            CallableOrigin::Def(CallableDefId::Function(id)) => self.db.function_signature(*id).ok_or("function signature is unavailable"),
-            CallableOrigin::Def(CallableDefId::Constructor(id)) => {
-                let mut sig = match self.db.contract_data(*id).constructor {
+    pub(super) fn try_callable_sig(&self, callable: &Callable) -> Result<Fn<Type>, &'static str> {
+        match callable.callee() {
+            Callee::Function(id) => self.db.function_signature(id).ok_or("function signature is unavailable"),
+            Callee::Constructor(id) => {
+                let mut sig = match self.db.contract_data(id).constructor {
                     Some(ctor) => self.db.function_signature(ctor).ok_or("constructor signature is unavailable")?,
                     None => Fn::default(),
                 };
-                sig.returns = Box::from([Type::new(self.db, TyKind::TypeDef((*id).into())).expect("a contract is nameable")]);
+                sig.returns = Box::from([Type::new(self.db, TyKind::TypeDef(id.into())).expect("a contract is nameable")]);
                 Ok(sig)
             }
-            CallableOrigin::Allocation(ty) => Ok(Fn {
+            Callee::Allocation(ty) => Ok(Fn {
                 visibility: Visibility::Internal,
                 mutability: Mutability::Pure,
                 params: Box::from([Type::primitive(self.db, Primitive::Uint(256))]),
                 returns: Box::from([ty.at_loc(self.db, Location::Memory)]),
             }),
-            CallableOrigin::Def(CallableDefId::Event(id)) => self.db.event_signature(*id).ok_or("event signature is unavailable"),
-            CallableOrigin::Def(CallableDefId::Error(id)) => self.db.error_signature(*id).ok_or("error signature is unavailable"),
-            CallableOrigin::Def(CallableDefId::Modifier(id)) => self.db.modifier_signature(*id).ok_or("modifier signature is unavailable"),
-            CallableOrigin::Builtin(builtin) => Ok(builtin.call_sig(self.db)),
-            CallableOrigin::Def(CallableDefId::Getter(id)) => self.db.getter_signature(*id).ok_or("getter variable type is unavailable"),
+            Callee::Event(id) => self.db.event_signature(id).ok_or("event signature is unavailable"),
+            Callee::Error(id) => self.db.error_signature(id).ok_or("error signature is unavailable"),
+            Callee::Modifier(id) => self.db.modifier_signature(id).ok_or("modifier signature is unavailable"),
+            Callee::Builtin(builtin) => Ok(builtin.call_sig(self.db)),
+            Callee::Getter(id) => self.db.getter_signature(id).ok_or("getter variable type is unavailable"),
         }
     }
 
@@ -1203,48 +1244,13 @@ impl<'db, 'store> Inferer<'db, 'store> {
     }
 
     pub(super) fn callable_type(&self, callable: &Callable) -> Ty {
-        match callable.origin() {
-            CallableOrigin::Builtin(builtin) => Ty::new(
-                self.db,
-                TyKind::Function {
-                    callee: Callee::Builtin(*builtin),
-                    kind: callable.kind(),
-                },
-            ),
-            CallableOrigin::Def(CallableDefId::Function(id)) => Ty::new(
-                self.db,
-                TyKind::Function {
-                    callee: Callee::Fn(*id),
-                    kind: callable.kind(),
-                },
-            ),
-            CallableOrigin::Def(CallableDefId::Getter(id)) => Ty::new(
-                self.db,
-                TyKind::Function {
-                    callee: Callee::Getter(*id),
-                    kind: callable.kind(),
-                },
-            ),
-            CallableOrigin::Def(CallableDefId::Constructor(id)) => Ty::new(
-                self.db,
-                TyKind::Function {
-                    callee: Callee::Constructor(*id),
-                    kind: callable.kind(),
-                },
-            ),
-            CallableOrigin::Allocation(ty) => Ty::new(
-                self.db,
-                TyKind::Function {
-                    callee: Callee::Allocation(*ty),
-                    kind: callable.kind(),
-                },
-            ),
-            // The rest drop their kinds. On Resolution-level kind decodes callability
-            // On Type-level Kind decodes call-semantics which isn't apllicabe to them
-            CallableOrigin::Def(CallableDefId::Error(id)) => Ty::new(self.db, TyKind::Error(*id)),
-            CallableOrigin::Def(CallableDefId::Event(id)) => Ty::new(self.db, TyKind::Event(*id)),
-            CallableOrigin::Def(CallableDefId::Modifier(id)) => Ty::new(self.db, TyKind::Modifier(*id)),
-        }
+        Ty::new(
+            self.db,
+            TyKind::Callable {
+                callee: callable.callee(),
+                kind: callable.kind(),
+            },
+        )
     }
 }
 
@@ -1253,6 +1259,8 @@ impl<'db, 'store> Inferer<'db, 'store> {
 fn enum_literal_is_in_range(db: &dyn HirDb, store: &SyntaxStore, arg: ExprId, id: EnumId) -> bool {
     let value = match &store.exprs[arg] {
         Expr::Literal(literal) => literal.integer_value(),
+        // A paren is the same literal one level in: `E((5))` is out of range too.
+        Expr::Paren { inner } => return enum_literal_is_in_range(db, store, *inner, id),
         _ => None,
     };
     let Some(value) = value else {

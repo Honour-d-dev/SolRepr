@@ -8,10 +8,10 @@ use crate::hir::builtins::BuiltinFn;
 use crate::hir::diagnostics::SemanticDiagnostic;
 use crate::hir::exprs::{Expr, ExprId};
 use crate::hir::item_data::SemanticId;
-use crate::hir::resolution::{CallableOrigin, Field as ResolvedField, Local, Resolution};
-use crate::hir::types::{Location, RefKind, VariableKind};
+use crate::hir::resolution::{Field as ResolvedField, Local, Resolution};
+use crate::hir::types::{Callee, Location, RefKind, VariableKind};
 use crate::hir::types::{Mutability, Ty, TyKind, Type};
-use crate::ir::def_map::{CallableDefId, DefId};
+use crate::ir::def_map::DefId;
 
 use super::Inferer;
 
@@ -96,16 +96,9 @@ impl<'db, 'store> Inferer<'db, 'store> {
             .is_some_and(|bases| bases.contains(&DefId::Contract(base)))
     }
 
-    /// Infers `expr` as a value and runs the value-position checks: a bare
-    /// overload set is not a value, and a tuple hole is not a component.
+    /// Infers `expr` as a value and runs the value-position checks.
     pub(super) fn check_rvalue(&mut self, expr: ExprId) -> Ty {
-        let ty = self.infer_in(expr, UsageContext::Empty);
-        let is_call = matches!(self.input.store.exprs[expr], Expr::Call { .. });
-        if !is_call && matches!(self.tables.expr_resolution(expr), Some(Resolution::Callables(_))) {
-            self.fail(SemanticId::Expr(expr), "no matching declaration found after variable lookup", ());
-        }
-        self.check_tuple_holes(expr);
-        ty
+        self.infer_in(expr, UsageContext::Empty)
     }
 
     /// Infers `expr` as an lvalue, with `rhs` as the type being written.
@@ -127,7 +120,7 @@ impl<'db, 'store> Inferer<'db, 'store> {
 
     /// Whether `expr` has the shape of an lvalue — `Err` carries the diagnostic. Legality only;
     /// the write's effect is charged at resolution time.
-    fn lvalue_verdict(&self, expr: ExprId) -> Result<(), &'static str> {
+    pub(super) fn lvalue_verdict(&self, expr: ExprId) -> Result<(), &'static str> {
         match &self.input.store.exprs[expr] {
             // A name is writable exactly when it denotes a variable.
             Expr::Ident(_) => match self.tables.expr_resolution(expr) {
@@ -147,6 +140,8 @@ impl<'db, 'store> Inferer<'db, 'store> {
             // An element is writable exactly when its base is; the base is a step towards the lvalue, so
             // the pointer rule does not apply to it.
             Expr::ArrayAccess { base, .. } => self.lvalue_verdict(*base),
+            // A paren is a destructuring target of one: `(a) = 5` writes `a`.
+            Expr::Paren { inner } => self.lvalue_verdict(*inner),
             // A destructuring target is writable when every present component
             // is; an omitted component is an ignored slot.
             Expr::Tuple(elems) => elems.iter().flatten().try_for_each(|elem| self.lvalue_verdict(*elem)),
@@ -158,18 +153,18 @@ impl<'db, 'store> Inferer<'db, 'store> {
 
     /// Whether `ty` is a storage *pointer* — a rebindable handle, as opposed to a bound storage
     /// reference (a state variable, or `p.field`/`p[i]`).
-    fn is_storage_pointer(&self, ty: Ty) -> bool {
+    pub(super) fn is_storage_pointer(&self, ty: Ty) -> bool {
         ty.loc(self.db) == Some(Location::Storage(RefKind::Pointer))
     }
 
     /// Infers a returned value: a value first, then a value of the right type.
     pub(super) fn check_return(&mut self, expr: ExprId) -> Ty {
         let ty = self.check_rvalue(expr);
-        self.check_return_value(expr);
+        self.check_return_value(expr, ty);
         ty
     }
 
-    fn check_return_value(&mut self, expr: ExprId) {
+    fn check_return_value(&mut self, expr: ExprId, value_ty: Ty) {
         // `None` means the return types themselves are unresolved; their own
         // diagnostics already fired, so the return statement adds nothing.
         let returns = match self.def_returns() {
@@ -190,7 +185,6 @@ impl<'db, 'store> Inferer<'db, 'store> {
             Some(r) => r,
         };
 
-        let value_ty = self.tables.expr_ty(expr);
         if value_ty.is_invalid(self.db) {
             return;
         }
@@ -234,7 +228,7 @@ impl<'db, 'store> Inferer<'db, 'store> {
 
     /// Infers the callee of an `emit` and checks it denotes an event.
     pub(super) fn check_emit(&mut self, expr: ExprId) -> Ty {
-        self.check_invocation(expr, UsageContext::Empty, "an event", |origin| origin.is_event())
+        self.check_invocation(expr, UsageContext::Empty, "an event", Callee::is_event)
     }
 
     /// Infers the callee of a `revert` and checks it denotes an error — or the `revert`
@@ -249,21 +243,21 @@ impl<'db, 'store> Inferer<'db, 'store> {
                 Ty::invalid(self.db),
             );
         }
-        self.check_invocation(expr, UsageContext::Revert, "an error", |origin| {
-            origin.is_error() || matches!(origin, CallableOrigin::Builtin(BuiltinFn::Revert))
+        self.check_invocation(expr, UsageContext::Revert, "an error", |callee| {
+            callee.is_error() || matches!(callee, Callee::Builtin(BuiltinFn::Revert))
         })
     }
 
     /// The callee of an invocation that must denote a specific declaration
     /// category — `emit` and `revert`.
-    fn check_invocation(&mut self, expr: ExprId, context: UsageContext, what: &str, want: fn(&CallableOrigin) -> bool) -> Ty {
+    fn check_invocation(&mut self, expr: ExprId, context: UsageContext, what: &str, want: fn(Callee) -> bool) -> Ty {
         let ty = self.infer_in(expr, context);
         // A callee that already failed has reported here; a second "not callable" says it twice.
         if ty.is_invalid(self.db) {
             return ty;
         }
         match self.tables.expr_resolution(expr) {
-            Some(Resolution::Callable(callable)) if want(callable.origin()) => {}
+            Some(Resolution::Callable(callable)) if want(callable.callee()) => {}
             Some(Resolution::Callable(_)) => self.fail(SemanticId::Expr(expr), format!("this call is not {what}"), ()),
             _ => self.fail(SemanticId::Expr(expr), "expression is not callable", ()),
         }
@@ -275,27 +269,15 @@ impl<'db, 'store> Inferer<'db, 'store> {
     pub(super) fn check_modifier(&mut self, expr: ExprId) -> Ty {
         let ty = self.infer_in(expr, UsageContext::Modifier);
         match self.tables.expr_resolution(expr) {
-            Some(Resolution::Callable(callable)) => match callable.origin() {
-                CallableOrigin::Def(CallableDefId::Modifier(_)) => {}
-                CallableOrigin::Def(CallableDefId::Constructor(base)) if self.allows_base_constructor(*base) => {}
+            Some(Resolution::Callable(callable)) => match callable.callee() {
+                Callee::Modifier(_) => {}
+                Callee::Constructor(base) if self.allows_base_constructor(base) => {}
                 _ => self.fail(SemanticId::Expr(expr), "this call is not a modifier", ()),
             },
             _ if self.tables.expr_ty(expr).is_invalid(self.db) => {}
             _ => self.fail(SemanticId::Expr(expr), "expression is not callable", ()),
         }
         ty
-    }
-
-    fn check_tuple_holes(&mut self, expr: ExprId) {
-        let Expr::Tuple(elems) = &self.input.store.exprs[expr] else {
-            return;
-        };
-        if elems.iter().any(Option::is_none) {
-            return self.fail(SemanticId::Expr(expr), "tuple component cannot be empty", ());
-        }
-        for elem in elems.iter().flatten() {
-            self.check_tuple_holes(*elem);
-        }
     }
 
     // ── State effects & payability ───────────────────────────────────────

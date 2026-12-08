@@ -289,11 +289,15 @@ impl SemanticDiagnostic {
 pub struct DiagnosticSink {
     diagnostics: Vec<SemanticDiagnostic>,
     reported: FxHashSet<DiagnosticKey>,
+    /// The sites already spoken for, so a consumer can ask whether a failure is
+    /// its to report rather than guessing that someone else did.
+    anchors: FxHashSet<DiagnosticAnchor>,
 }
 
 impl DiagnosticSink {
     pub fn push(&mut self, diagnostic: SemanticDiagnostic) {
         if diagnostic.code().allows_multiple() || self.reported.insert(diagnostic.key()) {
+            self.anchors.insert(diagnostic.anchor());
             self.diagnostics.push(diagnostic);
         }
     }

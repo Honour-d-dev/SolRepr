@@ -144,20 +144,38 @@ fn declaration_docs_name_the_declaration() {
     let DefId::Error(id) = def("Bad") else {
         panic!("Bad is an error");
     };
-    assert!(selector_doc(Ty::new(&db, TyKind::Error(id))).contains("Bad"));
+    assert!(
+        selector_doc(Ty::new(
+            &db,
+            TyKind::Callable {
+                callee: Callee::Error(id),
+                kind: CallKind::Direct
+            }
+        ))
+        .contains("Bad")
+    );
 
     let DefId::Event(id) = def("Done") else {
         panic!("Done is an event");
     };
-    assert!(selector_doc(Ty::new(&db, TyKind::Event(id))).contains("Done"));
+    assert!(
+        selector_doc(Ty::new(
+            &db,
+            TyKind::Callable {
+                callee: Callee::Event(id),
+                kind: CallKind::Direct
+            }
+        ))
+        .contains("Done")
+    );
 
     let DefId::Function(id) = def("ping") else {
         panic!("ping is a function");
     };
     let fty = Ty::new(
         &db,
-        TyKind::Function {
-            callee: Callee::Fn(id),
+        TyKind::Callable {
+            callee: Callee::Function(id),
             kind: CallKind::ViaType(ViaTypeKind::NonLibrary),
         },
     );

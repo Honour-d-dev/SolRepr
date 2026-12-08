@@ -25,8 +25,15 @@ fn error_and_event_type_display_include_parameter_lists() {
         unreachable!()
     };
 
-    assert_eq!(TyKind::Error(error).display(&db), "error Failure(uint256 code, address)");
-    assert_eq!(TyKind::Event(event).display(&db), "event Changed(address from, uint256 tokenId)");
+    let callable = |callee| TyKind::Callable {
+        callee,
+        kind: CallKind::Direct,
+    };
+    assert_eq!(callable(Callee::Error(error)).display(&db), "error Failure(uint256 code, address)");
+    assert_eq!(
+        callable(Callee::Event(event)).display(&db),
+        "event Changed(address from, uint256 tokenId)"
+    );
 }
 
 #[test]

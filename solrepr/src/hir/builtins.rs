@@ -916,15 +916,19 @@ impl<'db> BuiltinDb<'db> {
             TyKind::Primitive(Primitive::FixedBytes(_)) => Cow::Borrowed(&FIXED_BYTES_MEMBERS),
             TyKind::Array { elem, size } => self.array_members(loc, size, &elem),
             TyKind::FnPtr(sig) => self.fn_ptr_members(sig.visibility),
-            TyKind::Function { callee, kind } => self.function_members(callee, kind),
-            TyKind::Error(id) => Cow::Owned(vec![Field(BuiltinField::ErrorSelector(id))]),
-            TyKind::Event(id) => {
+            TyKind::Callable {
+                callee: Callee::Error(id), ..
+            } => Cow::Owned(vec![Field(BuiltinField::ErrorSelector(id))]),
+            TyKind::Callable {
+                callee: Callee::Event(id), ..
+            } => {
                 if self.db.event_data(id).anonymous {
                     Cow::Borrowed(&[])
                 } else {
                     Cow::Owned(vec![Field(BuiltinField::EventSelector(id))])
                 }
             }
+            TyKind::Callable { callee, kind } => self.function_members(callee, kind),
             _ => Cow::Borrowed(&[]),
         }
     }
@@ -958,10 +962,12 @@ impl<'db> BuiltinDb<'db> {
         // builtin pointer gets the same members as an external declared
         // one.
         let selector = match callee {
-            Callee::Fn(id) => Field(BuiltinField::FnSelector(id)),
+            Callee::Function(id) => Field(BuiltinField::FnSelector(id)),
             Callee::Getter(id) => Field(BuiltinField::GetterSelector(id)),
             Callee::Builtin(id) => Field(BuiltinField::BuiltinFnSelector(id)),
-            Callee::Constructor(_) | Callee::Allocation(_) => return Cow::Borrowed(&[]),
+            Callee::Constructor(_) | Callee::Allocation(_) | Callee::Error(_) | Callee::Event(_) | Callee::Modifier(_) => {
+                return Cow::Borrowed(&[]);
+            }
         };
         match kind {
             CallKind::External => Cow::Owned(vec![selector, Field(BuiltinField::FnAddress)]),
@@ -969,7 +975,7 @@ impl<'db> BuiltinDb<'db> {
             // solc gives `.selector` when the function is part of the
             // external interface.
             CallKind::ViaType(_) | CallKind::Bound | CallKind::Base(BaseKind::Explicit | BaseKind::Super)
-                if matches!(callee, Callee::Fn(id)
+                if matches!(callee, Callee::Function(id)
                         if matches!(self.db.function_data(id).vis, Visibility::Public | Visibility::External)) =>
             {
                 Cow::Owned(vec![selector])
@@ -979,7 +985,7 @@ impl<'db> BuiltinDb<'db> {
             // `.selector`; an implemented `public` stays internal until it
             // becomes a pointer.
             CallKind::Base(BaseKind::SelfQualified)
-                if matches!(callee, Callee::Fn(id) if {
+                if matches!(callee, Callee::Function(id) if {
                     let data = self.db.function_data(id);
                     data.vis == Visibility::External
                         || (data.vis == Visibility::Public && !data.has_body)

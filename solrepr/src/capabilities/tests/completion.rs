@@ -104,6 +104,16 @@ fn dot_completion_on_cast_receiver() {
 }
 
 #[test]
+fn dot_completion_on_parenthesized_receiver() {
+    let source = r#"contract C { struct S { uint x; } function f(S memory s) external { (s). ; ((s)). ; } }"#;
+    let (db, file) = make_test_db(source);
+    for marker in ["(s).", "((s))."] {
+        let labels = dot_labels(&db, file, marker);
+        assert_eq!(labels, ["x"], "{marker}");
+    }
+}
+
+#[test]
 fn dot_completion_on_types_function() {
     let (db, file) = make_test_db(FIXTURE);
     let labels = dot_labels(&db, file, "IERC20.transfer.");
