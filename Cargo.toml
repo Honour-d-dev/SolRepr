@@ -1,5 +1,5 @@
 [workspace]
-members = ["solrepr"]
+members = ["solrepr", "solicit"]
 resolver = "3"
 
 [profile.release]

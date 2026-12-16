@@ -1,0 +1,7 @@
+[env]
+# These tests write an executable and then run it. libtest runs tests on
+# threads, and a `fork` in one thread can inherit another thread's open write
+# handle for the file being exec'd, which makes `execve` fail with ETXTBSY
+# ("Text file busy"). Running one test at a time removes the race; the suite is
+# fast enough that serial execution costs nothing.
+RUST_TEST_THREADS = "1"
