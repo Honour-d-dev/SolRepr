@@ -1,9 +1,6 @@
-//! Real-compiler tests: the contract between `solicit` and actual `solc`.
-//!
-//! The fake-compiler tests pin what we send and how we react; these pin what
-//! solc does with it — exit status, error shapes, ranges, imports, base path,
-//! and stopping a running process. Pinned to one 0.8.x release, installed once
-//! into the svm store on first use. Run with `--features solc-tests`.
+//! Real-compiler tests: the contract with actual `solc` — exit status, error
+//! shapes and ranges, imports, base path, and cancellation. Pinned to 0.8.39,
+//! installed into the svm store on first use; run with `--features solc-tests`.
 
 #![cfg(feature = "solc-tests")]
 
@@ -17,17 +14,16 @@ use semver::Version;
 use solicit::schema::{Error as SolcError, ErrorType, Severity, Source, StandardJSONInput, StandardJSONOutput};
 use solicit::{Error, Solc, Store, Stores, installed};
 
-/// The pinned release: the highest 0.8.x, so the fixtures and pragmas we
-/// already know apply. Absent from a fresh machine, so the first run proves
-/// installation.
+/// The highest 0.8.x release; absent from a fresh machine, so the first run
+/// proves installation.
 const PINNED: &str = "0.8.39";
 
 fn pinned() -> Version {
     Version::parse(PINNED).expect("the pinned version parses")
 }
 
-/// Discovery over the real svm store only: no `PATH` or other stores can
-/// satisfy the test, so a missing compiler is installed into svm.
+/// Discovery over the real svm store only: no `PATH` or other store can satisfy
+/// the test, so a missing compiler is installed into svm.
 fn stores() -> Stores {
     let mut stores = Stores::from_env();
     stores.path = None;
@@ -41,8 +37,7 @@ fn stores() -> Stores {
 fn solc() -> Solc {
     static SOLC: OnceLock<Solc> = OnceLock::new();
     SOLC.get_or_init(|| {
-        Solc::new(&stores(), &pinned())
-            .unwrap_or_else(|error| panic!("real solc {PINNED} could not be provisioned: {error}"))
+        Solc::new(&stores(), &pinned()).unwrap_or_else(|error| panic!("real solc {PINNED} could not be provisioned: {error}"))
     })
     .clone()
 }
@@ -139,9 +134,7 @@ fn resolves_a_remapped_import_from_the_inline_closure() {
 
     let test = "// SPDX-License-Identifier: MIT\npragma solidity ^0.8.20;\nimport \"@x/B.sol\";\ncontract C is B {}\n";
     let b = "// SPDX-License-Identifier: MIT\npragma solidity ^0.8.20;\ncontract B {}\n";
-    let output = solc
-        .compile(sources(&[("src/Test.sol", test), ("lib/B.sol", b)]))
-        .expect("compile");
+    let output = solc.compile(sources(&[("src/Test.sol", test), ("lib/B.sol", b)])).expect("compile");
 
     assert!(output.status.success(), "solc failed: {}", output.stderr);
     assert!(!output.has_errors(), "{:?}", output.output.errors);
@@ -229,7 +222,7 @@ fn cancels_a_real_compile_in_flight() {
     }
     source.push_str("}\n");
 
-    let handle = solc().start(sources(&[("src/Big.sol", &source)])).expect("start");
+    let handle = solc().start_compile(sources(&[("src/Big.sol", &source)])).expect("start");
     std::thread::sleep(Duration::from_millis(100));
     let started = Instant::now();
     handle.cancel();

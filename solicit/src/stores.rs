@@ -1,13 +1,6 @@
-//! Finding solc binaries on a machine.
-//!
-//! Each framework that compiles Solidity keeps its own compiler store, and a
-//! machine commonly has several: Foundry and the `svm` CLI share one, solc-select
-//! has its own, and Hardhat downloads into its cache. Discovery is a table over
-//! those layouts rather than a trait per store — the variation is data (a
-//! directory and a filename shape), not behaviour.
-//!
-//! Order is part of the interface: framework stores first, then `PATH`. Within
-//! a store, the first matching candidate wins.
+//! Finding solc binaries on a machine. Discovery is a table over framework
+//! store layouts — svm/Foundry, solc-select, Hardhat — then `PATH`, in that
+//! order; within a store the first matching candidate wins.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -42,11 +35,8 @@ impl Store {
     }
 }
 
-/// A compiler binary found on the machine.
-///
-/// `version` comes from the filename, or from a single `--version` probe for
-/// [`Store::Path`]. It is a claim, not a fact; `Solc::new` verifies the binary
-/// it returns.
+/// A compiler binary found on the machine. `version` is a filename claim, or a
+/// `--version` probe for [`Store::Path`], not a fact; `Solc::new` verifies it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Installed {
     pub version: Version,
@@ -54,10 +44,8 @@ pub struct Installed {
     pub store: Store,
 }
 
-/// The directories and search path discovery reads.
-///
-/// A parameter bundle, not configuration: tests point it at fixture trees so
-/// discovery never touches the real `$HOME`, and `path` is `None` when no
+/// The directories and search path discovery reads. Tests point it at fixture
+/// trees so discovery never touches the real `$HOME`; `path` is `None` when no
 /// `PATH` lookup should happen.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Stores {
@@ -85,9 +73,8 @@ impl Stores {
 }
 
 /// Every compiler the machine has, newest first and deduplicated by version.
-///
-/// Equal versions found in more than one store collapse to the earlier store in
-/// discovery order, so the result says which copy `Solc::new` would prefer.
+/// Equal versions keep the earlier store in discovery order, so the result says
+/// which copy [`Solc::new`] would prefer.
 pub fn installed(stores: &Stores) -> Vec<Installed> {
     let mut found = candidates(stores);
     found.sort_by(|a, b| b.version.cmp(&a.version));
@@ -96,11 +83,8 @@ pub fn installed(stores: &Stores) -> Vec<Installed> {
 }
 
 /// The compiler for an exact version, verified against its `--version` output.
-///
-/// `None` when no candidate claims the version, or every candidate that did was
-/// unusable — a stale file, a binary for another platform, or a filename that
-/// lied. Verification failures are skipped rather than reported, because
-/// discovery is allowed to find junk.
+/// `None` when no candidate claims it or every candidate was unusable — a stale
+/// file, a foreign-platform binary, or a lying filename is skipped, not reported.
 pub(crate) fn find(stores: &Stores, version: &Version) -> Option<Solc> {
     for candidate in candidates(stores) {
         if &candidate.version != version {
@@ -131,14 +115,28 @@ fn svm_compilers(stores: &Stores) -> Vec<Installed> {
                 return None;
             }
             let version = Version::parse(entry.file_name().to_str()?).ok()?;
-            let binary = entry.path().join(format!("solc-{version}{}", exe_suffix()));
-            binary.is_file().then(|| Installed {
+            let path = svm_binary(&entry.path(), &version, exe_suffix())?;
+            Some(Installed {
                 version,
-                path: binary,
+                path,
                 store: Store::Svm,
             })
         })
         .collect()
+}
+
+/// svm-rs writes `solc-<version>` on every platform; accept a suffixed copy too
+/// for tools that add one.
+fn svm_binary(directory: &Path, version: &Version, suffix: &str) -> Option<PathBuf> {
+    let plain = directory.join(format!("solc-{version}"));
+    if plain.is_file() {
+        return Some(plain);
+    }
+    if suffix.is_empty() {
+        return None;
+    }
+    let suffixed = directory.join(format!("solc-{version}{suffix}"));
+    suffixed.is_file().then_some(suffixed)
 }
 
 fn solc_select_compilers(stores: &Stores) -> Vec<Installed> {
@@ -287,11 +285,9 @@ pub(crate) fn probe(path: &Path) -> Result<Version, Error> {
     })
 }
 
-/// Run `run` until it stops failing with [`std::io::ErrorKind::ExecutableFileBusy`].
-///
-/// A binary another process is still writing cannot be executed yet — a package
-/// manager installing a compiler is the real case — and that is a wait rather
-/// than a verdict. Every other error returns immediately.
+/// Run `run` until it stops failing with [`std::io::ErrorKind::ExecutableFileBusy`]:
+/// a binary another process is still writing is a wait, not a verdict. Every
+/// other error returns immediately.
 pub(crate) fn retrying<T>(mut run: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
     for _ in 0..100 {
         match run() {
@@ -304,11 +300,9 @@ pub(crate) fn retrying<T>(mut run: impl FnMut() -> std::io::Result<T>) -> std::i
     run()
 }
 
-/// The first Solidity version in `solc --version` output.
-///
-/// Tokens are matched whole rather than by substring: build metadata makes
-/// `0.8.2` a substring of `0.8.28`, and the metadata suffix is not valid semver
-/// (`+commit.7893614a.Linux.g++`), so it is cut at the first `+`.
+/// The first Solidity version in `solc --version` output. Tokens are matched
+/// whole so `0.8.2` is not read out of `0.8.28`, and metadata is cut at the
+/// first `+` because it is not valid semver.
 fn reported_version(output: &str) -> Option<Version> {
     output
         .split_whitespace()
@@ -354,8 +348,7 @@ fn svm_dir(home: &Path) -> PathBuf {
     }
     #[cfg(not(feature = "install"))]
     {
-        // Mirrors `svm-rs`'s own resolution: `~/.svm` unless it is absent and a
-        // data-directory copy exists.
+        // Mirrors svm-rs: `~/.svm` unless absent and a data-directory copy exists.
         let legacy = home.join(".svm");
         let shared = data_dir(home).join("svm");
         if !legacy.exists() && shared.exists() { shared } else { legacy }
@@ -408,7 +401,23 @@ mod tests {
     use std::ffi::OsString;
     use std::path::PathBuf;
 
-    use super::{Store, hardhat_platform_for, home_from, reported_version, retrying, scan_hardhat};
+    use semver::Version;
+
+    use super::{Store, hardhat_platform_for, home_from, reported_version, retrying, scan_hardhat, svm_binary};
+
+    #[test]
+    fn svm_binary_reads_both_naming_shapes() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let directory = temp.path().join("0.8.39");
+        std::fs::create_dir_all(&directory).expect("version dir");
+        let version = Version::new(0, 8, 39);
+        std::fs::write(directory.join("solc-0.8.39"), "").expect("write");
+        assert_eq!(svm_binary(&directory, &version, ".exe"), Some(directory.join("solc-0.8.39")));
+        std::fs::remove_file(directory.join("solc-0.8.39")).expect("remove");
+        std::fs::write(directory.join("solc-0.8.39.exe"), "").expect("write");
+        assert_eq!(svm_binary(&directory, &version, ".exe"), Some(directory.join("solc-0.8.39.exe")));
+        assert_eq!(svm_binary(&directory, &version, ""), None);
+    }
 
     #[test]
     fn hardhat_platform_names_match_hardhat() {

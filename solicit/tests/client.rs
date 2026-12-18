@@ -1,14 +1,21 @@
 //! Tests that cross the public interface: a real child process for compiling,
 //! fixture directories for discovery. No network, no real `$HOME`.
 
-use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use semver::Version;
-use solicit::schema::{ErrorComponent, ErrorType, Language, Severity, Source, StandardJSONInput};
-use solicit::{Error, Solc, Store, Stores, installed};
+#[cfg(unix)]
 use std::collections::HashMap;
+#[cfg(unix)]
+use std::ffi::OsString;
+
+#[cfg(unix)]
+use semver::Version;
+#[cfg(unix)]
+use solicit::schema::{ErrorComponent, ErrorType, Language, Severity, Source, StandardJSONInput};
+#[cfg(unix)]
+use solicit::{Error, Solc};
+use solicit::{Store, Stores, installed};
 
 /// Stores rooted in a fixture tree, with no `PATH` lookup unless a test adds one.
 fn stores(home: &Path) -> Stores {
@@ -163,7 +170,7 @@ fn compile_can_be_cancelled() {
          exec sleep 30\n",
     );
     let solc = verified(&path);
-    let handle = solc.start(input("contract Test {}").sources).unwrap();
+    let handle = solc.start_compile(input("contract Test {}").sources).unwrap();
     let token = handle.cancel_token();
 
     let started = Instant::now();
@@ -287,7 +294,7 @@ fn installed_lists_every_store() {
 
     let svm = stores.svm.join("0.8.28");
     fs::create_dir_all(&svm).unwrap();
-    fs::write(svm.join(format!("solc-0.8.28{suffix}")), "").unwrap();
+    fs::write(svm.join("solc-0.8.28"), "").unwrap();
 
     let solc_select = home.join(".solc-select/artifacts/solc-0.8.27");
     fs::create_dir_all(&solc_select).unwrap();
@@ -314,7 +321,7 @@ fn installed_dedupes_by_version_keeping_the_preferred_store() {
 
     let svm = stores.svm.join("0.8.28");
     fs::create_dir_all(&svm).unwrap();
-    fs::write(svm.join(format!("solc-0.8.28{suffix}")), "").unwrap();
+    fs::write(svm.join("solc-0.8.28"), "").unwrap();
 
     let solc_select = home.join(".solc-select/artifacts/solc-0.8.28");
     fs::create_dir_all(&solc_select).unwrap();
@@ -394,9 +401,8 @@ fn new_skips_a_binary_whose_filename_lies() {
     let found = Solc::new(&stores, &Version::new(0, 8, 28)).unwrap();
     assert_eq!(found.path(), honest);
 
-    // The lying svm entry does not make 0.8.29 findable either — and in an
-    // install-capable build, asking for it would go to the network, so only the
-    // read-only build asserts it.
+    // The lying svm entry does not make 0.8.29 findable either; only the
+    // read-only build asserts it, since an install-capable build would hit the network.
     #[cfg(not(feature = "install"))]
     assert!(matches!(Solc::new(&stores, &Version::new(0, 8, 29)), Err(Error::NotFound { .. })));
 }
@@ -426,6 +432,9 @@ fn available_is_empty_without_install() {
 #[cfg(not(feature = "install"))]
 #[test]
 fn new_reports_a_missing_version() {
+    use semver::Version;
+    use solicit::{Error, Solc};
+
     let temp = tempfile::tempdir().unwrap();
     let error = Solc::new(&stores(temp.path()), &Version::new(0, 8, 28)).unwrap_err();
     assert!(

@@ -1,39 +1,13 @@
-//! A client for the Solidity compiler: find, verify, optionally install, and drive `solc`.
+//! A client for the Solidity compiler: find, verify, optionally install, and
+//! drive `solc` through `--standard-json`.
 //!
-//! solc is a process, not a library — there is no stable linkable API, so every
-//! caller speaks Standard JSON to a child process. This module hides everything
-//! around that: where compilers live on a machine, whether a binary really
-//! reports the version its filename claims, how a missing version is installed,
-//! and how solc's Standard JSON output is decoded.
+//! Versions are exact. `solc` exits 0 even on compile errors, so the exit status
+//! rides in [`CompileOutput`]; only spawn and stdout-parse failures are [`Error`].
+//! Downloads happen only in builds with the `install` feature.
 //!
-//! The interface has two halves:
-//!
-//! - **Provisioning.** [`installed`] lists what the machine has and
-//!   [`Solc::new`] selects an exact version and verifies it, downloading a
-//!   missing one when this build has the `install` feature.
-//! - **Compiling.** [`Solc::compile`] pipes the sources and its [`Config`]
-//!   through `solc --standard-json` and returns the decoded
-//!   [`schema::StandardJSONOutput`].
-//!
-//! Invariants worth knowing before calling:
-//!
-//! - Versions are exact. A range or alias cannot be passed at all: the
-//!   interface takes [`semver::Version`], not a string.
-//! - `solc` exits 0 even when compilation fails, so the exit status is carried
-//!   in [`CompileOutput`] rather than turned into an error. Only a failure to
-//!   spawn the process or to parse its stdout is an [`Error`].
-//! - [`installed`] reports filename-derived versions and does not verify them
-//!   (`PATH` is the exception: it has no version in its name, so it is probed
-//!   once). [`Solc::new`] verifies the binary it returns.
-//! - A download happens only in builds that enabled `install`: the default
-//!   build reports [`Error::NotFound`] instead, so no call can fetch over the
-//!   network by accident.
-//! - Compilers found by [`Solc::new`] come from framework-managed stores —
-//!   svm/Foundry, solc-select, Hardhat — and then from `PATH`.
-//!
-//! Standard JSON schema types are owned by the `solc` crate and re-exported as
-//! `schema`; discovery types and layout are in `stores`; `Solc` and how it runs
-//! are here.
+//! [`Solc::start_compile`] returns a [`CompileHandle`] that can be cancelled from
+//! another thread through [`CancelToken`]. Standard JSON types are re-exported
+//! as `schema`.
 
 mod stores;
 mod types;
@@ -53,14 +27,9 @@ pub use solc as schema;
 pub use stores::{Installed, Store, Stores, installed};
 pub use types::{CancelToken, CompileOutput, Config, Error};
 
-/// A compiler binary, identified by where it is and what it reports, plus the
-/// configuration it compiles with.
-///
-/// Constructing one runs `--version`, so the version is a fact rather than a
-/// filename claim. The configuration starts as [`Config::default`] and is
-/// tuned through [`Solc::config_mut`] — clone the compiler when the same
-/// binary serves two projects or two configurations; cloning does not probe
-/// again.
+/// A compiler binary, its reported version, and the configuration it compiles
+/// with. Constructing one probes `--version`; cloning does not probe again, so
+/// clone to serve two projects or two configurations.
 #[derive(Debug, Clone)]
 pub struct Solc {
     executable: PathBuf,
@@ -108,21 +77,16 @@ impl Solc {
         &mut self.config
     }
 
-    /// Compile `sources` under the current configuration, returning
-    /// diagnostics and the raw output. The sources are the only per-compile
-    /// input; everything else comes from [`Solc::config`].
-    ///
-    /// A non-zero exit is not an error here: solc exits 0 even when it reports
-    /// compilation errors, so a non-zero status means the invocation itself
-    /// went wrong and the caller can inspect [`CompileOutput::status`]. Only a
-    /// spawn failure or unparseable stdout is an [`Error`].
+    /// Compile `sources` under the current configuration, returning diagnostics
+    /// and raw output. solc exits 0 even on compile errors, so inspect
+    /// [`CompileOutput::status`]; only spawn or stdout-parse failures are [`Error`].
     pub fn compile(&self, sources: HashMap<PathBuf, Source>) -> Result<CompileOutput, Error> {
-        self.start(sources)?.wait()
+        self.start_compile(sources)?.wait()
     }
 
-    /// Start a compile and return before it finishes, so the caller can cancel
-    /// it or wait for it on another thread.
-    pub fn start(&self, sources: HashMap<PathBuf, Source>) -> Result<CompileHandle, Error> {
+    /// Start a compile and return before it finishes; the handle can be
+    /// cancelled from another thread or waited on here.
+    pub fn start_compile(&self, sources: HashMap<PathBuf, Source>) -> Result<CompileHandle, Error> {
         let config = &self.config;
         if config.no_import_callback && !config.allow_paths.is_empty() {
             return Err(Error::NoImportCallbackWithAllowPaths);
@@ -200,9 +164,8 @@ fn read_in_background(mut stream: impl Read + Send + 'static) -> JoinHandle<std:
     })
 }
 
-/// A running compile. `cancel` can be called from another thread; `wait`
-/// consumes the handle and returns the decoded output, or [`Error::Cancelled`]
-/// once the child has been killed.
+/// A running compile. [`CompileHandle::wait`] consumes it and returns the
+/// output, or [`Error::Cancelled`] if it was cancelled first.
 pub struct CompileHandle {
     child: Child,
     stdout: JoinHandle<std::io::Result<Vec<u8>>>,
@@ -211,15 +174,19 @@ pub struct CompileHandle {
 }
 
 impl CompileHandle {
-    /// A cloneable token that stops this compile from another thread.
+    /// The handles cancel token. call token.cancel() to kill the process.
     pub fn cancel_token(&self) -> CancelToken {
         self.cancel.clone()
     }
 
+    /// Request cancellation; [`Self::wait`] kills the child and returns
+    /// [`Error::Cancelled`].
     pub fn cancel(&self) {
         self.cancel.cancel();
     }
 
+    /// Wait for the child; returns its output, or [`Error::Cancelled`] once
+    /// killed.
     pub fn wait(mut self) -> Result<CompileOutput, Error> {
         loop {
             if let Some(status) = self.child.try_wait()? {
@@ -250,9 +217,7 @@ impl CompileHandle {
 pub fn available() -> Result<Vec<semver::Version>, Error> {
     #[cfg(feature = "install")]
     {
-        let mut versions = svm_rs::blocking_all_versions().map_err(|error| Error::Releases {
-            error: error.to_string(),
-        })?;
+        let mut versions = svm_rs::blocking_all_versions().map_err(|error| Error::Releases { error: error.to_string() })?;
         versions.reverse();
         Ok(versions)
     }
@@ -286,7 +251,6 @@ fn install(version: &semver::Version) -> Result<Solc, Error> {
     Err(Error::NotFound { version: version.clone() })
 }
 
-/// The Standard JSON document for `input`.
 fn standard_json(input: &StandardJSONInput) -> String {
     serde_json::to_string(input).expect("the Standard JSON input is serializable")
 }

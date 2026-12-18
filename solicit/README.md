@@ -11,10 +11,9 @@ process status and stderr.
 solc is a batch compiler: a binary that reads `--standard-json` from stdin, writes the result to
 stdout, and exits. `solicit` adapts that process interface into an ordinary Rust library call —
 binary discovery, exact-version verification, process spawning, and output decoding — so solc can
-be used in Rust like a library. 
-Hence the name SOLiCit - soliciting solc.
+be used in Rust like a library. Hence the name SOLiCit — soliciting solc.
 
-It owns the invocation boundary and nothing else
+It owns the invocation boundary and nothing else.
 
 ## Finding a compiler
 
@@ -64,6 +63,13 @@ of public fields — language, settings, root, include paths, allow paths, and t
 policy — tuned one field at a time through `solc.config_mut()`. When the same binary serves two
 projects or two configurations, clone the `Solc`; cloning does not re-verify it.
 
+## Cancellation
+
+For finer control, `Solc::start_compile(sources)` returns a `CompileHandle`.
+`cancel()` can be used to kill the process if its still running thread. 
+`wait()` waits and returns the output, or `Error::Cancelled` if the process is killed.
+`handle_token()` clones cancel-token.
+
 [`examples/full.rs`](examples/full.rs) shows the public API end to end: discovery, exact-version
 selection, compiler settings, output selection, include paths, `allow_paths` /
 `no_import_callback`, diagnostics, and artifacts.
@@ -75,5 +81,5 @@ selection, compiler settings, output selection, include paths, `allow_paths` /
   solc's own per-release defaults unless set; nothing is silently rewritten before the input is
   sent.
 - Versions are exact: the API takes `semver::Version`, never a range or alias.
-- Compilation errors are data only process failures are `Error`s 
+- Compilation errors are data; only process failures are `Error`s.
 - Solicit does not install a missing solc unless `install` was enabled.

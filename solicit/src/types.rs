@@ -1,8 +1,6 @@
-//! The process-facing types the crate's interface is made of: what configures
-//! the child process, what the process gives back, and the error taxonomy.
-//!
-//! Standard JSON schema types are owned by the `solc` crate and re-exported as
-//! `schema`; this module keeps only the facts the schema cannot express.
+//! The process-facing types: what configures the child process, what it gives
+//! back, and the error taxonomy. Standard JSON schema types live in `solc` and
+//! are re-exported as `schema`.
 
 use std::fmt;
 use std::path::PathBuf;
@@ -11,13 +9,9 @@ use std::process::ExitStatus;
 use semver::Version;
 use solc::{Language, Optimizer, Settings, Severity, StandardJSONOutput};
 
-// ── What we pass ─────────────────────────────────────────────────────────
-
 /// Everything fixed about how a compiler is invoked: the process context and
-/// the schema halves of the Standard JSON document. Only the sources vary per
-/// compile, so they are not here — they are [`Solc::compile`]'s argument.
-///
-/// [`Solc::compile`]: crate::Solc::compile
+/// the Standard JSON schema halves. Only the sources vary per compile and are
+/// [`crate::Solc::compile`]'s argument.
 #[derive(Debug, Clone)]
 pub struct Config {
     /// The working directory for the child process; relative imports and
@@ -36,9 +30,8 @@ pub struct Config {
     pub settings: Settings,
 }
 
-/// Defaults: Solidity, the caller's working directory, diagnostics without
-/// artifacts, optimizer enabled at 200 runs. `evm_version` stays `None` —
-/// pinned, it would hard-error compilers too old to know it.
+/// Solidity, the caller's working directory, diagnostics without artifacts,
+/// optimizer at 200 runs; `evm_version` stays `None` so old compilers accept it.
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -58,8 +51,6 @@ impl Default for Config {
         }
     }
 }
-
-// ── Output ──────────────────────────────────────────────────────────
 
 /// What one invocation produced: the process's own output plus its JSON.
 #[derive(Debug)]
@@ -81,8 +72,6 @@ impl CompileOutput {
             .is_some_and(|errors| errors.iter().any(|diagnostic| diagnostic.severity == Severity::Error))
     }
 }
-
-// ── Errors ───────────────────────────────────────────────────────────────
 
 /// Everything that can go wrong between asking for a compiler and reading its
 /// diagnostics.
@@ -160,7 +149,7 @@ impl From<std::io::Error> for Error {
     }
 }
 
-/// A shared flag that stops a running compile.
+/// A cloneable flag that stops a running compile from another thread.
 #[derive(Clone, Debug, Default)]
 pub struct CancelToken {
     cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
