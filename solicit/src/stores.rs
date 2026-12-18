@@ -6,9 +6,8 @@
 //! those layouts rather than a trait per store — the variation is data (a
 //! directory and a filename shape), not behaviour.
 //!
-//! Order is part of the interface: `SOLC_PATH` first because it is explicit,
-//! then framework stores, then `PATH`. Within a store, the first matching
-//! candidate wins.
+//! Order is part of the interface: framework stores first, then `PATH`. Within
+//! a store, the first matching candidate wins.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -21,8 +20,6 @@ use crate::{Error, Solc};
 /// Where a discovered compiler came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Store {
-    /// The executable named by `SOLC_PATH`.
-    SolcPath,
     /// The svm data directory, shared by the `svm` CLI and Foundry.
     Svm,
     /// `solc-select`'s artifact directory.
@@ -37,7 +34,6 @@ impl Store {
     /// The name used in diagnostics and logs.
     pub fn name(self) -> &'static str {
         match self {
-            Self::SolcPath => "SOLC_PATH",
             Self::Svm => "svm",
             Self::SolcSelect => "solc-select",
             Self::Hardhat => "hardhat",
@@ -49,8 +45,8 @@ impl Store {
 /// A compiler binary found on the machine.
 ///
 /// `version` comes from the filename, or from a single `--version` probe for
-/// [`Store::SolcPath`] and [`Store::Path`]. It is a claim, not a fact;
-/// `Solc::new` verifies the binary it returns.
+/// [`Store::Path`]. It is a claim, not a fact; `Solc::new` verifies the binary
+/// it returns.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Installed {
     pub version: Version,
@@ -65,8 +61,6 @@ pub struct Installed {
 /// `PATH` lookup should happen.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Stores {
-    /// The executable named by `SOLC_PATH`; explicit, so it wins every store.
-    pub solc_path: Option<PathBuf>,
     /// The user's home directory; framework stores are relative to it.
     pub home: PathBuf,
     /// The svm data directory.
@@ -82,7 +76,6 @@ impl Stores {
     pub fn from_env() -> Self {
         let home = home_dir();
         Self {
-            solc_path: std::env::var_os("SOLC_PATH").map(PathBuf::from),
             svm: svm_dir(&home),
             caches: cache_dir(&home),
             home,
@@ -123,30 +116,11 @@ pub(crate) fn find(stores: &Stores, version: &Version) -> Option<Solc> {
 }
 
 fn candidates(stores: &Stores) -> Vec<Installed> {
-    let mut found = solc_path_compiler(stores);
-    found.extend(svm_compilers(stores));
+    let mut found = svm_compilers(stores);
     found.extend(solc_select_compilers(stores));
     found.extend(hardhat_compilers(stores));
     found.extend(path_compilers(stores));
     found
-}
-
-fn solc_path_compiler(stores: &Stores) -> Vec<Installed> {
-    let Some(binary) = &stores.solc_path else {
-        return Vec::new();
-    };
-    if !binary.is_file() {
-        return Vec::new();
-    }
-    probe(binary)
-        .ok()
-        .map(|version| Installed {
-            version,
-            path: binary.clone(),
-            store: Store::SolcPath,
-        })
-        .into_iter()
-        .collect()
 }
 
 fn svm_compilers(stores: &Stores) -> Vec<Installed> {
@@ -185,17 +159,22 @@ fn solc_select_compilers(stores: &Stores) -> Vec<Installed> {
 }
 
 fn hardhat_compilers(stores: &Stores) -> Vec<Installed> {
-    let root = stores.caches.join("hardhat-nodejs");
+    let Some(current) = hardhat_platform() else {
+        return Vec::new();
+    };
+    scan_hardhat(&hardhat_cache_root(stores), current, cfg!(windows))
+}
+
+fn scan_hardhat(root: &Path, current: &str, windows: bool) -> Vec<Installed> {
     let mut found = Vec::new();
     for cache in ["compilers-v2", "compilers-v3"] {
         for platform in entries(&root.join(cache)) {
+            if !platform.file_name().to_str().is_some_and(|name| name.eq_ignore_ascii_case(current)) {
+                continue;
+            }
             for entry in entries(&platform.path()) {
                 let name = entry.file_name();
-                let Some((_, rest)) = name.to_str().and_then(|name| name.split_once("-v")) else {
-                    continue;
-                };
-                let version = rest.split('+').next().unwrap_or(rest);
-                let Ok(version) = Version::parse(version) else {
+                let Some(version) = name.to_str().and_then(hardhat_version) else {
                     continue;
                 };
                 if entry.path().is_file() {
@@ -208,7 +187,63 @@ fn hardhat_compilers(stores: &Stores) -> Vec<Installed> {
             }
         }
     }
+    if windows {
+        // Hardhat 3 extracts zipped Windows builds to `compilers-v3/<version>/solc.exe`.
+        for entry in entries(&root.join("compilers-v3")) {
+            if !entry.path().is_dir() {
+                continue;
+            }
+            let Some(version) = entry.file_name().to_str().and_then(|name| Version::parse(name).ok()) else {
+                continue;
+            };
+            let binary = entry.path().join("solc.exe");
+            if binary.is_file() {
+                found.push(Installed {
+                    version,
+                    path: binary,
+                    store: Store::Hardhat,
+                });
+            }
+        }
+    }
     found
+}
+
+fn hardhat_version(name: &str) -> Option<Version> {
+    if name.ends_with(".zip") || name.ends_with(".does.not.work") {
+        return None;
+    }
+    let (_, rest) = name.split_once("-v")?;
+    let version = rest.split('+').next().unwrap_or(rest);
+    let version = version.strip_suffix(exe_suffix()).unwrap_or(version);
+    Version::parse(version).ok()
+}
+
+/// Hardhat's compiler cache root: env-paths puts a `Cache` component on Windows.
+fn hardhat_cache_root(stores: &Stores) -> PathBuf {
+    #[cfg(windows)]
+    {
+        stores.caches.join("hardhat-nodejs").join("Cache")
+    }
+    #[cfg(not(windows))]
+    {
+        stores.caches.join("hardhat-nodejs")
+    }
+}
+
+/// Hardhat's compiler cache directory name for the current platform.
+fn hardhat_platform() -> Option<&'static str> {
+    hardhat_platform_for(std::env::consts::OS, std::env::consts::ARCH)
+}
+
+fn hardhat_platform_for(os: &str, arch: &str) -> Option<&'static str> {
+    match (os, arch) {
+        ("windows", "x86_64" | "aarch64") => Some("windows-amd64"),
+        ("macos", "x86_64" | "aarch64") => Some("macosx-amd64"),
+        ("linux", "x86_64") => Some("linux-amd64"),
+        ("linux", "aarch64") => Some("linux-arm64"),
+        _ => None,
+    }
 }
 
 fn path_compilers(stores: &Stores) -> Vec<Installed> {
@@ -252,7 +287,7 @@ pub(crate) fn probe(path: &Path) -> Result<Version, Error> {
     })
 }
 
-/// Run `run` until it stops failing with `ETXTBSY`.
+/// Run `run` until it stops failing with [`std::io::ErrorKind::ExecutableFileBusy`].
 ///
 /// A binary another process is still writing cannot be executed yet — a package
 /// manager installing a compiler is the real case — and that is a wait rather
@@ -260,7 +295,9 @@ pub(crate) fn probe(path: &Path) -> Result<Version, Error> {
 pub(crate) fn retrying<T>(mut run: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
     for _ in 0..100 {
         match run() {
-            Err(source) if source.raw_os_error() == Some(26) => std::thread::sleep(std::time::Duration::from_millis(2)),
+            Err(source) if source.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                std::thread::sleep(std::time::Duration::from_millis(2))
+            }
             result => return result,
         }
     }
@@ -296,9 +333,17 @@ fn exe_suffix() -> &'static str {
 }
 
 fn home_dir() -> PathBuf {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map_or_else(|| PathBuf::from("."), PathBuf::from)
+    home_from(std::env::var_os("HOME"), std::env::var_os("USERPROFILE"))
+}
+
+#[cfg(windows)]
+fn home_from(home: Option<OsString>, userprofile: Option<OsString>) -> PathBuf {
+    userprofile.or(home).map_or_else(|| PathBuf::from("."), PathBuf::from)
+}
+
+#[cfg(not(windows))]
+fn home_from(home: Option<OsString>, userprofile: Option<OsString>) -> PathBuf {
+    home.or(userprofile).map_or_else(|| PathBuf::from("."), PathBuf::from)
 }
 
 fn svm_dir(home: &Path) -> PathBuf {
@@ -360,7 +405,74 @@ fn cache_dir(home: &Path) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use super::reported_version;
+    use std::ffi::OsString;
+    use std::path::PathBuf;
+
+    use super::{Store, hardhat_platform_for, home_from, reported_version, retrying, scan_hardhat};
+
+    #[test]
+    fn hardhat_platform_names_match_hardhat() {
+        assert_eq!(hardhat_platform_for("windows", "x86_64"), Some("windows-amd64"));
+        assert_eq!(hardhat_platform_for("windows", "aarch64"), Some("windows-amd64"));
+        assert_eq!(hardhat_platform_for("macos", "x86_64"), Some("macosx-amd64"));
+        assert_eq!(hardhat_platform_for("macos", "aarch64"), Some("macosx-amd64"));
+        assert_eq!(hardhat_platform_for("linux", "x86_64"), Some("linux-amd64"));
+        assert_eq!(hardhat_platform_for("linux", "aarch64"), Some("linux-arm64"));
+        assert_eq!(hardhat_platform_for("freebsd", "x86_64"), None);
+    }
+
+    #[test]
+    fn hardhat_scan_skips_archives_and_reads_windows_version_dirs() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let root = temp.path();
+        let platform = root.join("compilers-v3").join("windows-amd64");
+        std::fs::create_dir_all(&platform).expect("platform dir");
+        std::fs::write(platform.join("solc-windows-amd64-v0.8.39+commit.ce47f2c8.exe"), "").expect("write");
+        std::fs::write(platform.join("solc-windows-amd64-v0.8.38+commit.11111111.zip"), "").expect("write");
+        std::fs::write(platform.join("solc-windows-amd64-v0.8.37+commit.22222222.does.not.work"), "").expect("write");
+        let extracted = root.join("compilers-v3").join("0.8.36");
+        std::fs::create_dir_all(&extracted).expect("version dir");
+        std::fs::write(extracted.join("solc.exe"), "").expect("write");
+
+        let found = scan_hardhat(root, "windows-amd64", true);
+        let mut versions: Vec<_> = found.iter().map(|entry| entry.version.to_string()).collect();
+        versions.sort();
+        assert_eq!(versions, ["0.8.36", "0.8.39"]);
+        assert!(found.iter().all(|entry| entry.store == Store::Hardhat));
+
+        let mac = root.join("compilers-v2").join("macosx-amd64");
+        std::fs::create_dir_all(&mac).expect("mac dir");
+        std::fs::write(mac.join("solc-macosx-amd64-v0.8.35+commit.33333333"), "").expect("write");
+        let found = scan_hardhat(root, "macosx-amd64", false);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].version.to_string(), "0.8.35");
+    }
+
+    #[test]
+    fn home_prefers_the_platform_variable() {
+        let home = OsString::from("/home/me");
+        let profile = OsString::from("C:\\Users\\me");
+        let preferred = if cfg!(windows) { profile.clone() } else { home.clone() };
+        assert_eq!(home_from(Some(home.clone()), Some(profile.clone())), PathBuf::from(preferred));
+        assert_eq!(home_from(None, Some(profile.clone())), PathBuf::from(profile));
+        assert_eq!(home_from(Some(home.clone()), None), PathBuf::from(home));
+        assert_eq!(home_from(None, None), PathBuf::from("."));
+    }
+
+    #[test]
+    fn retrying_waits_for_a_busy_binary() {
+        let mut attempts = 0;
+        let result = retrying(|| {
+            attempts += 1;
+            if attempts < 3 {
+                Err(std::io::Error::from(std::io::ErrorKind::ExecutableFileBusy))
+            } else {
+                Ok(attempts)
+            }
+        })
+        .unwrap();
+        assert_eq!(result, 3);
+    }
 
     #[test]
     fn reported_versions_are_matched_as_tokens() {

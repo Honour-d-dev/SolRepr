@@ -18,8 +18,7 @@ It owns the invocation boundary and nothing else
 
 ## Finding a compiler
 
-Discovery checks, in order: `SOLC_PATH`, svm/Foundry, solc-select, Hardhat's compiler cache, and
-`PATH`.
+Discovery checks, in order: svm/Foundry, solc-select, Hardhat's compiler cache, and `PATH`.
 
 - `Stores::from_env()` reads those locations.
 - `installed(&stores)` lists discovered compilers, newest first.

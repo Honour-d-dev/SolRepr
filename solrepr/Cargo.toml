@@ -18,6 +18,8 @@ rustc-hash = "2.1.2"
 slotmap = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+semver = "1"
+solicit = { path = "../solicit", features = ["install"] }
 tree-sitter = "0.26.6"
 tree-sitter-solidity = { git = "https://github.com/Honour-d-dev/tree-sitter-solidity.git", rev = "287df995095bb404dae546badf0b272beb52b38f" }
 salsa = "0.26.2"
@@ -32,3 +34,7 @@ smallvec = "1.15.2"
 num-bigint = "0.4.6"
 dashmap = "6.2.1"
 glob = "0.3.4"
+
+[features]
+# Enables the slower tests that need a real compiler
+solc-tests = []

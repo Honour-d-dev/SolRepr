@@ -37,8 +37,15 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: ". -> target"
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.svm
+            ~/.local/share/svm
+            ~/AppData/Roaming/svm
+          key: svm-0.8.39-${{ runner.os }}
       - run: cargo check --locked
-      - run: cargo test --locked
+      - run: cargo test --locked --workspace --features solc-tests
       - run: cargo clippy --locked
 
   rust-windows:
@@ -53,8 +60,15 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: ". -> target"
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.svm
+            ~/.local/share/svm
+            ~/AppData/Roaming/svm
+          key: svm-0.8.39-${{ runner.os }}
       - run: cargo check --locked
-      - run: cargo test --locked
+      - run: cargo test --locked --workspace --features solc-tests
 
   extension:
     name: Extension

@@ -13,7 +13,6 @@ use std::collections::HashMap;
 /// Stores rooted in a fixture tree, with no `PATH` lookup unless a test adds one.
 fn stores(home: &Path) -> Stores {
     Stores {
-        solc_path: None,
         home: home.to_path_buf(),
         svm: home.join(".svm"),
         caches: home.join(".cache"),
@@ -148,6 +147,39 @@ fn compile_rejects_output_that_is_not_json() {
 
 #[cfg(unix)]
 #[test]
+fn compile_can_be_cancelled() {
+    use std::time::{Duration, Instant};
+
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("solc");
+    write_executable(
+        &path,
+        "#!/bin/sh\n\
+         if [ \"$1\" = \"--version\" ]; then\n\
+           echo 'Version: 0.8.28+commit.01234567.Linux.g++'\n\
+           exit 0\n\
+         fi\n\
+         cat > /dev/null\n\
+         exec sleep 30\n",
+    );
+    let solc = verified(&path);
+    let handle = solc.start(input("contract Test {}").sources).unwrap();
+    let token = handle.cancel_token();
+
+    let started = Instant::now();
+    token.cancel();
+    let error = handle.wait().unwrap_err();
+
+    assert!(matches!(error, Error::Cancelled), "{error}");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "cancellation should stop the child promptly: {:?}",
+        started.elapsed()
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn compile_passes_no_import_callback() {
     let temp = tempfile::tempdir().unwrap();
     let path = fake_solc(temp.path(), "0.8.28", "{}");
@@ -251,18 +283,20 @@ fn installed_lists_every_store() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path();
     let stores = stores(home);
+    let suffix = std::env::consts::EXE_SUFFIX;
 
     let svm = stores.svm.join("0.8.28");
     fs::create_dir_all(&svm).unwrap();
-    fs::write(svm.join("solc-0.8.28"), "").unwrap();
+    fs::write(svm.join(format!("solc-0.8.28{suffix}")), "").unwrap();
 
     let solc_select = home.join(".solc-select/artifacts/solc-0.8.27");
     fs::create_dir_all(&solc_select).unwrap();
-    fs::write(solc_select.join("solc-0.8.27"), "").unwrap();
+    fs::write(solc_select.join(format!("solc-0.8.27{suffix}")), "").unwrap();
 
-    let hardhat = home.join(".cache/hardhat-nodejs/compilers-v2/linux-amd64");
+    let platform = hardhat_platform();
+    let hardhat = hardhat_cache(&stores).join("compilers-v2").join(platform);
     fs::create_dir_all(&hardhat).unwrap();
-    fs::write(hardhat.join("solc-linux-amd64-v0.8.25+commit.46a2c3d4"), "").unwrap();
+    fs::write(hardhat.join(format!("solc-{platform}-v0.8.25+commit.46a2c3d4{suffix}")), "").unwrap();
 
     let found = installed(&stores);
     let versions: Vec<_> = found.iter().map(|installed| installed.version.to_string()).collect();
@@ -276,18 +310,62 @@ fn installed_dedupes_by_version_keeping_the_preferred_store() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path();
     let stores = stores(home);
+    let suffix = std::env::consts::EXE_SUFFIX;
 
     let svm = stores.svm.join("0.8.28");
     fs::create_dir_all(&svm).unwrap();
-    fs::write(svm.join("solc-0.8.28"), "").unwrap();
+    fs::write(svm.join(format!("solc-0.8.28{suffix}")), "").unwrap();
 
     let solc_select = home.join(".solc-select/artifacts/solc-0.8.28");
     fs::create_dir_all(&solc_select).unwrap();
-    fs::write(solc_select.join("solc-0.8.28"), "").unwrap();
+    fs::write(solc_select.join(format!("solc-0.8.28{suffix}")), "").unwrap();
 
     let found = installed(&stores);
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].store, Store::Svm);
+}
+
+/// Hardhat's platform cache directory name on the current machine.
+fn hardhat_platform() -> &'static str {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("windows", "x86_64" | "aarch64") => "windows-amd64",
+        ("macos", "x86_64" | "aarch64") => "macosx-amd64",
+        ("linux", "aarch64") => "linux-arm64",
+        _ => "linux-amd64",
+    }
+}
+
+/// Where Hardhat keeps its compiler cache under the injected `Stores`.
+fn hardhat_cache(stores: &Stores) -> PathBuf {
+    #[cfg(windows)]
+    {
+        stores.caches.join("hardhat-nodejs").join("Cache")
+    }
+    #[cfg(not(windows))]
+    {
+        stores.caches.join("hardhat-nodejs")
+    }
+}
+
+#[test]
+fn installed_ignores_hardhat_binaries_for_other_platforms() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let stores = stores(home);
+    let suffix = std::env::consts::EXE_SUFFIX;
+    let current = hardhat_platform();
+    let other = if current == "linux-amd64" { "windows-amd64" } else { "linux-amd64" };
+
+    let cache = hardhat_cache(&stores).join("compilers-v2");
+    for (platform, version) in [(current, "0.8.25"), (other, "0.8.28")] {
+        let directory = cache.join(platform);
+        fs::create_dir_all(&directory).unwrap();
+        fs::write(directory.join(format!("solc-{platform}-v{version}+commit.46a2c3d4{suffix}")), "").unwrap();
+    }
+
+    let found = installed(&stores);
+    let versions: Vec<_> = found.iter().map(|installed| installed.version.to_string()).collect();
+    assert_eq!(versions, ["0.8.25"], "only the current platform is discoverable");
 }
 
 #[cfg(unix)]
@@ -337,6 +415,13 @@ fn new_matches_a_version_that_carries_build_metadata() {
     assert!(Solc::new(&stores, &Version::new(0, 8, 28)).is_ok());
 }
 
+/// A build that cannot install has nothing to list either.
+#[cfg(not(feature = "install"))]
+#[test]
+fn available_is_empty_without_install() {
+    assert!(solicit::available().expect("no install means no list").is_empty());
+}
+
 /// A build that cannot install reports the version instead of fetching it.
 #[cfg(not(feature = "install"))]
 #[test]
@@ -362,28 +447,6 @@ fn new_prefers_an_installed_compiler() {
 
     let solc = Solc::new(&stores, &Version::new(0, 8, 28)).unwrap();
     assert_eq!(solc.version(), &Version::new(0, 8, 28));
-}
-
-#[cfg(unix)]
-#[test]
-fn solc_path_overrides_framework_stores() {
-    let temp = tempfile::tempdir().unwrap();
-    let home = temp.path();
-    let explicit = home.join("custom-solc");
-    write_executable(&explicit, &fake_solc_script("0.8.28", "{}"));
-
-    let stores = Stores {
-        solc_path: Some(explicit.clone()),
-        ..stores(home)
-    };
-    let svm = stores.svm.join("0.8.28");
-    fs::create_dir_all(&svm).unwrap();
-    fs::write(svm.join("solc-0.8.28"), "").unwrap();
-
-    let found = installed(&stores);
-    assert_eq!(found.len(), 1);
-    assert_eq!(found[0].store, Store::SolcPath);
-    assert_eq!(Solc::new(&stores, &Version::new(0, 8, 28)).unwrap().path(), explicit);
 }
 
 #[cfg(unix)]

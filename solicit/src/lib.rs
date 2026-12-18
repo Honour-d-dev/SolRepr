@@ -23,14 +23,13 @@
 //!   in [`CompileOutput`] rather than turned into an error. Only a failure to
 //!   spawn the process or to parse its stdout is an [`Error`].
 //! - [`installed`] reports filename-derived versions and does not verify them
-//!   (`SOLC_PATH` and `PATH` are the exceptions: they have no version in their
-//!   names, so they are probed once). [`Solc::new`] verifies the binary it returns.
+//!   (`PATH` is the exception: it has no version in its name, so it is probed
+//!   once). [`Solc::new`] verifies the binary it returns.
 //! - A download happens only in builds that enabled `install`: the default
 //!   build reports [`Error::NotFound`] instead, so no call can fetch over the
 //!   network by accident.
-//! - Compilers found by [`Solc::new`] come from `SOLC_PATH` first, then
-//!   framework-managed stores — svm/Foundry, solc-select, Hardhat — and only
-//!   then from `PATH`.
+//! - Compilers found by [`Solc::new`] come from framework-managed stores —
+//!   svm/Foundry, solc-select, Hardhat — and then from `PATH`.
 //!
 //! Standard JSON schema types are owned by the `solc` crate and re-exported as
 //! `schema`; discovery types and layout are in `stores`; `Solc` and how it runs
@@ -40,9 +39,11 @@ mod stores;
 mod types;
 
 use std::collections::HashMap;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use solc::{Source, StandardJSONInput};
 
@@ -50,7 +51,7 @@ use crate::stores::{probe, retrying};
 
 pub use solc as schema;
 pub use stores::{Installed, Store, Stores, installed};
-pub use types::{CompileOutput, Config, Error};
+pub use types::{CancelToken, CompileOutput, Config, Error};
 
 /// A compiler binary, identified by where it is and what it reports, plus the
 /// configuration it compiles with.
@@ -116,6 +117,12 @@ impl Solc {
     /// went wrong and the caller can inspect [`CompileOutput::status`]. Only a
     /// spawn failure or unparseable stdout is an [`Error`].
     pub fn compile(&self, sources: HashMap<PathBuf, Source>) -> Result<CompileOutput, Error> {
+        self.start(sources)?.wait()
+    }
+
+    /// Start a compile and return before it finishes, so the caller can cancel
+    /// it or wait for it on another thread.
+    pub fn start(&self, sources: HashMap<PathBuf, Source>) -> Result<CompileHandle, Error> {
         let config = &self.config;
         if config.no_import_callback && !config.allow_paths.is_empty() {
             return Err(Error::NoImportCallbackWithAllowPaths);
@@ -164,20 +171,94 @@ impl Solc {
         stdin.write_all(standard_json(&input).as_bytes())?;
         drop(stdin);
 
-        let output = child.wait_with_output()?;
-        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-        let output_json: solc::StandardJSONOutput = if stdout.trim().is_empty() {
-            solc::StandardJSONOutput::default()
-        } else {
-            serde_json::from_str(&stdout).map_err(|source| Error::InvalidOutput { source })?
-        };
-
-        Ok(CompileOutput {
-            status: output.status,
+        let stdout = read_in_background(
+            child
+                .stdout
+                .take()
+                .ok_or_else(|| Error::Io(std::io::Error::other("solc stdout was not piped")))?,
+        );
+        let stderr = read_in_background(
+            child
+                .stderr
+                .take()
+                .ok_or_else(|| Error::Io(std::io::Error::other("solc stderr was not piped")))?,
+        );
+        Ok(CompileHandle {
+            child,
+            stdout,
             stderr,
-            output: output_json,
+            cancel: CancelToken::default(),
         })
+    }
+}
+
+fn read_in_background(mut stream: impl Read + Send + 'static) -> JoinHandle<std::io::Result<Vec<u8>>> {
+    thread::spawn(move || {
+        let mut buffer = Vec::new();
+        stream.read_to_end(&mut buffer)?;
+        Ok(buffer)
+    })
+}
+
+/// A running compile. `cancel` can be called from another thread; `wait`
+/// consumes the handle and returns the decoded output, or [`Error::Cancelled`]
+/// once the child has been killed.
+pub struct CompileHandle {
+    child: Child,
+    stdout: JoinHandle<std::io::Result<Vec<u8>>>,
+    stderr: JoinHandle<std::io::Result<Vec<u8>>>,
+    cancel: CancelToken,
+}
+
+impl CompileHandle {
+    /// A cloneable token that stops this compile from another thread.
+    pub fn cancel_token(&self) -> CancelToken {
+        self.cancel.clone()
+    }
+
+    pub fn cancel(&self) {
+        self.cancel.cancel();
+    }
+
+    pub fn wait(mut self) -> Result<CompileOutput, Error> {
+        loop {
+            if let Some(status) = self.child.try_wait()? {
+                let stdout = String::from_utf8_lossy(&self.stdout.join().expect("stdout reader panicked")?).into_owned();
+                let stderr = String::from_utf8_lossy(&self.stderr.join().expect("stderr reader panicked")?).into_owned();
+                let output: solc::StandardJSONOutput = if stdout.trim().is_empty() {
+                    solc::StandardJSONOutput::default()
+                } else {
+                    serde_json::from_str(&stdout).map_err(|source| Error::InvalidOutput { source })?
+                };
+                return Ok(CompileOutput { status, stderr, output });
+            }
+            if self.cancel.is_cancelled() {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+                let _ = self.stdout.join();
+                let _ = self.stderr.join();
+                return Err(Error::Cancelled);
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+/// Every Solidity release this build can fetch on this machine, newest first.
+///
+/// A build without `install` can fetch none, so the list is empty.
+pub fn available() -> Result<Vec<semver::Version>, Error> {
+    #[cfg(feature = "install")]
+    {
+        let mut versions = svm_rs::blocking_all_versions().map_err(|error| Error::Releases {
+            error: error.to_string(),
+        })?;
+        versions.reverse();
+        Ok(versions)
+    }
+    #[cfg(not(feature = "install"))]
+    {
+        Ok(Vec::new())
     }
 }
 

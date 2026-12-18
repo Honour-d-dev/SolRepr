@@ -8,16 +8,16 @@ publish = false
 [features]
 default = []
 # Pulls `svm-rs` (and its reqwest/rustls tree) so a missing compiler can be
-# downloaded. Off by default: discovery never needs the network.
+# downloaded. Off by default.
 install = ["dep:svm-rs"]
+# Enables tests that pull from an installed solc.
+# The compiler is downloaded if unavailable hence why we need 'install'.
+solc-tests = ["install"]
 
 [dependencies]
 semver = "1"
 serde_json = "1"
 solc = "0.3.7"
-# Pinned: `svm-rs` is the only writer of the svm data directory, and a drift
-# between its layout and our discovery table would make `ensure` install a
-# compiler that `find` cannot see.
 svm-rs = { version = "=0.5.26", package = "svm-rs", optional = true, default-features = false, features = ["blocking", "rustls"] }
 
 [dev-dependencies]

@@ -107,11 +107,15 @@ pub enum Error {
     },
     /// Downloading the requested version failed.
     Install { version: Version, error: String },
+    /// Fetching the list of installable releases failed.
+    Releases { error: String },
     /// The compiler wrote something other than Standard JSON to stdout.
     InvalidOutput { source: serde_json::Error },
     /// `--no-import-callback` forbids disk reads while `--allow-paths` grants
     /// them, so solc rejects the pair.
     NoImportCallbackWithAllowPaths,
+    /// The caller cancelled the compile before it finished.
+    Cancelled,
 }
 
 impl fmt::Display for Error {
@@ -129,10 +133,12 @@ impl fmt::Display for Error {
             Self::Install { version, error } => {
                 write!(f, "installing Solidity {version} failed: {error}")
             }
+            Self::Releases { error } => write!(f, "listing Solidity releases failed: {error}"),
             Self::InvalidOutput { source } => write!(f, "solc returned invalid JSON: {source}"),
             Self::NoImportCallbackWithAllowPaths => {
                 write!(f, "`--no-import-callback` cannot be combined with `--allow-paths`")
             }
+            Self::Cancelled => write!(f, "compilation was cancelled"),
         }
     }
 }
@@ -151,5 +157,21 @@ impl std::error::Error for Error {
 impl From<std::io::Error> for Error {
     fn from(error: std::io::Error) -> Self {
         Self::Io(error)
+    }
+}
+
+/// A shared flag that stops a running compile.
+#[derive(Clone, Debug, Default)]
+pub struct CancelToken {
+    cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl CancelToken {
+    pub fn cancel(&self) {
+        self.cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(std::sync::atomic::Ordering::Relaxed)
     }
 }
